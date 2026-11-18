@@ -1,0 +1,29 @@
+# Pendientes
+
+## reformular el asistente para la regeneración de remitos de la siguiente manera:
+1. Solicitarle al usuario el número de uno de los remitos a regenerarle el COT 
+2. El sistema recupera el viaje al cual pertenece y despliega en pantalla todos los remitos de ella (incluido el que se usó para hallarla)
+3. El usuario debe poder marcar cuales remitos regenerar
+    3.1 incluir la posibilidad de un marcar/desmarcar todos
+    3.2 permitir abrir el remito en pdf
+    3.3 incluir un filtro del lado del cliente por nro remito, cliente y otros campos que consideres
+4. Al clickear en siguiente se le solicita los datos de Vehículo y Transportista y por debajo la grilla de remitos seleccionados en el paso anterior y la posibilidad tambien aqui de abrir enpdf
+    4.1 validar datos obligatorios
+5. Tras confirmar, se inicia un proceso ciclico de carga, en la plataforma de regeneración de COT de ARBA, por cada remito correspondiente con los datos de cab y detalle ecera
+    5.1 Crear una clase a parte que implemente playright pero en segundo plano, es decir, que no abra un navegador dado que probablemente esta herramienta se ejecute en mobile.
+    5.2 Mostrar una barra de progreso con una descripcion clara de cómo va el proceso
+    5.3 Acumular información del proceso que luego será util para enviar resumen por email
+    5.4 capturar cualquier error que se presente de forma controlada
+6. Al finalizar, generar un resumen y enviarlo por email a las casillas de destino configuradas
+
+Ademas de contar con seguridad por autenticación con cuenta microsoft 365 corporativa @donyeyo.com.ar incluir una env var en la que se listes cuales emails corporativos pueden operar este módulo
+Escanea y soluciona cualquier caso donde una credencial este siendo expuesta en el frontend. Que no sea posible sustituir un rol, permisos o entidades manipulando el dom, local storage, cookies o similar. La seguridad es importante
+
+Para las acciones a realizar por playright en el navegador, estas serán trabajadas y especificadas al momento que tengamos el asistente de disparo listo. En ese momento te guiare con el paso a paso, indicandote a cual url ingresar, cuales campos rellenar, que botones de accion en la pantalla tocar, etc.
+Me gustaria incorporar simulacion de interaccion humana, es decir, que un flag me permita establecer si simular que la interaccion web la hace un humano incorporando pausas, borrado y correccion de ingreso de datos, etc
+
+Te dejo la documentación de la api de Finnegans por si necesitas revisar cual endpoint utilizar para obtener remitos, la descarga en pdf, consultas, etc
+docs/finnegans_api/Documentación API - Finnegans.mhtml
+
+Para el envio de emails, puedes copiarte de como se hizo aca:
+C:\Users\gabrielt\Documents\Proyectos\NotasCreditoDistribuidores\dy_automatizacion_nc_distribuidores

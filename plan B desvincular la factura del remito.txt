@@ -1,0 +1,15 @@
+desvincular la factura del remito
+el remito de la hoja de ruta (es vinculación) --  mas critico, nunca se hizo
+
+
+anulación del remito (eso mueve el stock)
+
+ejecutar funcionalida de despacho de hoja de ruta
+
+vinculación de remito con la factura
+
+
+reimpresion
+
+
+

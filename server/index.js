@@ -3,7 +3,16 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
+const tls = require('tls');
 require('dotenv').config();
+
+// Cargar certificados raíz del sistema operativo (necesario detrás de proxies corporativos/antivirus)
+if (typeof tls.setDefaultCACertificates === 'function' && typeof tls.getCACertificates === 'function') {
+    tls.setDefaultCACertificates([
+        ...tls.getCACertificates('default'),
+        ...tls.getCACertificates('system')
+    ]);
+}
 process.on('uncaughtException', (err) => {
     console.error('[CRITICAL] Uncaught Exception:', err);
 });

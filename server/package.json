@@ -4,8 +4,8 @@
   "description": "Finnegans Addons API Server",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js",
-    "dev": "nodemon index.js",
+    "start": "node --use-system-ca index.js",
+    "dev": "nodemon --use-system-ca index.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
