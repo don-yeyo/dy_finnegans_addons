@@ -2,16 +2,58 @@ const FinnegansService = require('../services/finnegansService');
 const finnegans = new FinnegansService();
 
 /**
+ * Busca el viaje (Hoja de Ruta) y todos sus remitos a partir del número de uno de los remitos.
+ * GET /api/finnegans/remitos/buscar-viaje?numero=...
+ */
+const buscarViajePorRemito = async (req, res) => {
+    try {
+        const { numero } = req.query;
+        if (!numero || !String(numero).trim()) {
+            return res.status(400).json({ error: 'Debe ingresar el número de remito.' });
+        }
+
+        const resultado = await finnegans.buscarViajePorRemito(numero);
+        res.json(resultado);
+    } catch (error) {
+        const status = error.statusCode || 500;
+        console.error(`[Finnegans] Error buscando viaje por remito (${status}):`, error.message);
+        res.status(status).json({ error: error.message || 'Error buscando el viaje del remito.' });
+    }
+};
+
+/**
+ * Obtiene y transmite el PDF de un remito (Finnegans GO o generación oficial de respaldo).
+ * GET /api/finnegans/remitos/:id/pdf?docNroInt=...
+ */
+const descargarRemitoPDF = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { docNroInt } = req.query;
+
+        if (!id) {
+            return res.status(400).json({ error: 'ID de remito requerido.' });
+        }
+
+        const { buffer, filename, source } = await finnegans.obtenerRemitoPDF(id, docNroInt);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+        res.setHeader('X-PDF-Source', source);
+        res.send(buffer);
+    } catch (error) {
+        const status = error.statusCode || 500;
+        console.error(`[Finnegans] Error obteniendo PDF del remito ${req.params.id}:`, error.message);
+        res.status(status).json({ error: error.message || 'Error obteniendo el PDF del remito.' });
+    }
+};
+
+/**
  * Buscar hojas de ruta en un rango de días.
  * GET /api/finnegans/hojas-ruta/rango?dias=5
  */
 const buscarHojasRutaRango = async (req, res) => {
-    console.log('[DEBUG] Recibida petición de rango de hojas de ruta');
     try {
-        const dias = parseInt(req.query.dias) || 5;
-        console.log(`[DEBUG] Buscando hojas para los últimos ${dias} días...`);
+        const dias = parseInt(req.query.dias, 10) || 5;
         const resultados = await finnegans.buscarHojasRutaRango(dias);
-        console.log('[DEBUG] Búsqueda finalizada, enviando respuesta.');
         res.json(resultados);
     } catch (error) {
         console.error('[Finnegans] Error buscando hojas por rango:', error.message);
@@ -56,19 +98,14 @@ const buscarEnvios = async (req, res) => {
 const getHojasRuta = async (req, res) => {
     try {
         const { id } = req.params;
-
         if (!id) {
             return res.status(400).json({ error: 'ID de envío requerido.' });
         }
-
         const hojasRuta = await finnegans.getHojasDeRuta(id);
         res.json(hojasRuta);
     } catch (error) {
         console.error('[Finnegans] Error obteniendo hojas de ruta:', error.message);
-        res.status(500).json({
-            error: 'Error obteniendo hojas de ruta.',
-            detalle: error.message
-        });
+        res.status(500).json({ error: 'Error obteniendo hojas de ruta.' });
     }
 };
 
@@ -79,19 +116,14 @@ const getHojasRuta = async (req, res) => {
 const getDetalleHojaRuta = async (req, res) => {
     try {
         const { id } = req.params;
-
         if (!id) {
             return res.status(400).json({ error: 'ID de hoja de ruta requerido.' });
         }
-
         const detalle = await finnegans.getDetalleHojaRuta(id);
         res.json(detalle);
     } catch (error) {
         console.error('[Finnegans] Error obteniendo detalle de hoja de ruta:', error.message);
-        res.status(500).json({
-            error: 'Error obteniendo detalle de hoja de ruta.',
-            detalle: error.message
-        });
+        res.status(500).json({ error: 'Error obteniendo detalle de hoja de ruta.' });
     }
 };
 
@@ -101,20 +133,12 @@ const getDetalleHojaRuta = async (req, res) => {
  */
 const getDetalleRemitoCOT = async (req, res) => {
     const { id } = req.params;
-    console.log(`[COT] Solicitando detalle extendido para remito ID: ${id}`);
     try {
         const detalle = await finnegans.getDetalleRemitoCOT(id);
-        console.log(`[COT] Detalle obtenido correctamente para ID: ${id}`);
         res.json(detalle);
     } catch (error) {
         console.error(`[Finnegans] Error obteniendo detalle de remito ${id}:`, error.message);
-        if (error.response) {
-            console.error('[Finnegans] Respuesta de error de la API:', error.response.data);
-        }
-        res.status(500).json({ 
-            error: 'Error obteniendo detalle de remito de Finnegans.',
-            detalle: error.message 
-        });
+        res.status(500).json({ error: 'Error obteniendo detalle de remito de Finnegans.' });
     }
 };
 
@@ -133,6 +157,8 @@ const getTransportistas = async (req, res) => {
 };
 
 module.exports = {
+    buscarViajePorRemito,
+    descargarRemitoPDF,
     buscarEnvios,
     getHojasRuta,
     getDetalleHojaRuta,
