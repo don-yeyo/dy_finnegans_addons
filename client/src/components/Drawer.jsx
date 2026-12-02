@@ -1,14 +1,17 @@
 import React from 'react';
 import { X, Settings, LayoutDashboard, RefreshCcw } from 'lucide-react';
 import { useNavigate, useLocation } from 'react-router-dom';
+import { useAuth } from '../config/AuthContext';
 
 const Drawer = ({ isOpen, onClose }) => {
     const navigate = useNavigate();
     const location = useLocation();
+    const { user } = useAuth();
+    const canOperateCOT = !!user?.permissions?.canOperateCOT;
 
     const menuItems = [
         { icon: <LayoutDashboard size={20} />, label: 'Dashboard', path: '/' },
-        { icon: <RefreshCcw size={20} />, label: 'Regeneración de COT', path: '/regeneracion-cot' },
+        ...(canOperateCOT ? [{ icon: <RefreshCcw size={20} />, label: 'Regeneración de COT', path: '/regeneracion-cot' }] : []),
         { icon: <Settings size={20} />, label: 'Configuración', path: '/configuracion' },
     ];
 

@@ -15,30 +15,26 @@ const getVersion = (req, res) => {
 };
 
 /**
- * Valida si un email está en la lista de autorizados.
- * GET /api/system/validate-email?email=algo@dominio.com
+ * Devuelve la identidad y permisos calculados en el servidor a partir del JWT verificado.
+ * GET /api/system/me
  */
-const validateEmail = (req, res) => {
-    const email = req.query.email;
-    if (!email) {
-        return res.status(400).json({ error: 'Email requerido', authorized: false });
+const getMe = (req, res) => {
+    if (!req.user) {
+        return res.status(401).json({ authenticated: false, error: 'Sesión no autenticada.' });
     }
 
-    const authorizedEmailsStr = process.env.AUTHORIZED_EMAILS || '';
-    const authorizedEmails = authorizedEmailsStr.split(',').map(e => e.trim().toLowerCase()).filter(e => e);
-
-    // Si no hay lista configurada, asumimos que todos los que pasaron el login del proveedor (ej. Microsoft/Google) están autorizados
-    // (Opcional: puedes cambiar esto para denegar por defecto si prefieres mayor seguridad)
-    if (authorizedEmails.length === 0) {
-        return res.json({ authorized: true, message: 'No hay restricción de emails configurada' });
-    }
-
-    const isAuthorized = authorizedEmails.includes(email.toLowerCase());
-    
-    res.json({ authorized: isAuthorized });
+    res.json({
+        authenticated: true,
+        user: {
+            email: req.user.email,
+            name: req.user.name,
+            provider: req.user.provider,
+            permissions: req.user.permissions
+        }
+    });
 };
 
 module.exports = {
     getVersion,
-    validateEmail
+    getMe
 };

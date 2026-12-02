@@ -1,24 +1,31 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
-import { RefreshCcw, ArrowRight, Wrench } from 'lucide-react';
+import { RefreshCcw, ArrowRight, Wrench, Lock } from 'lucide-react';
+import { useAuth } from '../config/AuthContext';
 
 const Dashboard = () => {
     const navigate = useNavigate();
+    const { user } = useAuth();
+    const canOperateCOT = !!user?.permissions?.canOperateCOT;
 
     const addons = [
         {
             icon: <RefreshCcw size={28} />,
             title: 'Regeneración de COT',
-            description: 'Buscar envíos, consultar hojas de ruta y regenerar el COT con nuevos datos de transporte.',
+            description: canOperateCOT
+                ? 'Buscar viaje por número de remito, seleccionar comprobantes y regenerar el COT en ARBA.'
+                : 'Acceso restringido a cuentas corporativas autorizadas (COT_AUTHORIZED_EMAILS).',
             path: '/regeneracion-cot',
-            ready: true
+            ready: canOperateCOT,
+            locked: !canOperateCOT
         },
         {
             icon: <Wrench size={28} />,
             title: 'Próximamente',
             description: 'Nuevas funcionalidades en desarrollo.',
             path: '#',
-            ready: false
+            ready: false,
+            locked: false
         }
     ];
 
@@ -48,9 +55,11 @@ const Dashboard = () => {
                             <h3>{addon.title}</h3>
                             <p>{addon.description}</p>
                         </div>
-                        {addon.ready && (
+                        {addon.ready ? (
                             <ArrowRight size={24} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-                        )}
+                        ) : addon.locked ? (
+                            <Lock size={20} style={{ color: 'var(--dy-red)', flexShrink: 0 }} />
+                        ) : null}
                     </div>
                 ))}
             </div>

@@ -1,8 +1,9 @@
 const express = require('express');
 const router = express.Router();
-const { getVersion, validateEmail } = require('../controllers/systemController');
+const { getVersion, getMe } = require('../controllers/systemController');
+const { requireAuth } = require('../middleware/authMiddleware');
 
 router.get('/version', getVersion);
-router.get('/validate-email', validateEmail);
+router.get('/me', requireAuth, getMe);
 
 module.exports = router;
