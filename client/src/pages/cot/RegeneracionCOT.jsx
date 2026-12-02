@@ -1,66 +1,74 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Card, Input } from '../../components/FormElements';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { Card, Input, Switch } from '../../components/FormElements';
 import { Button } from '../../components/Button';
 import Modal from '../../components/Modal';
 import { FinnegansService, COTService } from '../../services/api';
 import {
-    Search, ArrowLeft, ArrowRight, RefreshCcw, Eye, Send,
+    Search, ArrowLeft, ArrowRight, RefreshCcw, Send,
     Truck, FileText, CheckCircle, AlertCircle, Package, MapPin,
-    ChevronDown, ChevronUp, Filter, Calendar, User, Download, Copy
+    Calendar, User, Mail, CheckSquare, Square, ExternalLink,
+    ChevronDown, ChevronUp, XCircle, List
 } from 'lucide-react';
 
 const STEPS = [
-    { label: 'Hojas de Ruta', icon: Truck },
-    { label: 'Configuración', icon: FileText },
-    { label: 'Regeneración COT', icon: RefreshCcw }
+    { label: 'Buscar y Seleccionar', icon: Search },
+    { label: 'Vehículo y Transportista', icon: Truck },
+    { label: 'Regeneración y Resumen', icon: RefreshCcw }
 ];
 
-const DEFAULT_DAYS = parseInt(import.meta.env.VITE_DEFAULT_COT_DAYS || '5');
+const DEFAULT_DAYS = Math.min(5, Math.max(1, parseInt(import.meta.env.VITE_DEFAULT_COT_DAYS || '5', 10) || 5));
 
 const RegeneracionCOT = () => {
-    // --- State ---
     const [currentStep, setCurrentStep] = useState(0);
-    const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
 
-    // Step 1: Accordion / Selection
-    const [rangoDias, setRangoDias] = useState(() => {
-        const saved = localStorage.getItem('dy_cot_rango_dias');
-        return saved ? parseInt(saved) : DEFAULT_DAYS;
-    });
-    const [hojasRuta, setHojasRuta] = useState([]);
-    const [expandedHoja, setExpandedHoja] = useState(null);
-    const [remitosPorHoja, setRemitosPorHoja] = useState({});
-    const [selectedHoja, setSelectedHoja] = useState(null);
+    // Paso 1: Modo de búsqueda ('remito' por defecto | 'viajes' acordeón alternativo)
+    const [searchMode, setSearchMode] = useState('remito');
+    const [nroRemitoInput, setNroRemitoInput] = useState('');
+    const [searchingViaje, setSearchingViaje] = useState(false);
+    const [viajeData, setViajeData] = useState(null); // { hojaRuta, remitoBuscado, remitos }
+    const [selectedRemitoIds, setSelectedRemitoIds] = useState([]);
+    const [remitoFilter, setRemitoFilter] = useState('');
+    const [loadingPdfId, setLoadingPdfId] = useState(null);
 
-    // Step 2: Form
+    // Paso 1 (Modo alternativo: Acordeón de Viajes hasta 5 días)
+    const [rangoDias, setRangoDias] = useState(DEFAULT_DAYS);
+    const [hojasRuta, setHojasRuta] = useState([]);
+    const [loadingHojas, setLoadingHojas] = useState(false);
+    const [hrSearchTerm, setHrSearchTerm] = useState('');
+    const [expandedHojaId, setExpandedHojaId] = useState(null);
+    const [remitosPorHoja, setRemitosPorHoja] = useState({});
+    const [loadingRemitosHrId, setLoadingRemitosHrId] = useState(null);
+
+    // Paso 2: Datos de Vehículo y Transportista
     const [cotForm, setCotForm] = useState({
         cuitTransportista: '',
         razonSocialTransportista: '',
         patente: '',
         patenteAcoplado: '',
         fechaPartida: new Date().toISOString().split('T')[0],
-        horaPartida: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', ''),
+        horaPartida: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '')
     });
+    const [humanSimulation, setHumanSimulation] = useState(true);
 
-    const [processingBatch, setProcessingBatch] = useState(false);
-    const [batchResults, setBatchResults] = useState([]); // [{ remitoId, success, nroCOT, error }]
-    const [currentBatchIndex, setCurrentBatchIndex] = useState(0);
-    const [cotResult, setCotResult] = useState(null);
-    const [showConfirmModal, setShowConfirmModal] = useState(false);
-    const [searchTerm, setSearchTerm] = useState('');
-    const [alertModal, setAlertModal] = useState({ show: false, title: '', message: '', type: 'warning' });
-    const [viewingDetalle, setViewingDetalle] = useState(null);
-    const [retryingIndex, setRetryingIndex] = useState(null);
-
-    // Transportistas
+    // Buscador de Transportistas
     const [transportistas, setTransportistas] = useState([]);
     const [loadingTransportistas, setLoadingTransportistas] = useState(false);
     const [transportistaSearch, setTransportistaSearch] = useState('');
     const [showTransportistas, setShowTransportistas] = useState(false);
     const transportistaRef = useRef(null);
 
-    // Clic afuera para cerrar dropdown
+    // Paso 3: Proceso en segundo plano, barra de progreso y cancelación
+    const [startingJob, setStartingJob] = useState(false);
+    const [cancellingJob, setCancellingJob] = useState(false);
+    const [jobState, setJobState] = useState(null);
+    const pollingRef = useRef(null);
+
+    // Modales auxiliares
+    const [showConfirmModal, setShowConfirmModal] = useState(false);
+    const [alertModal, setAlertModal] = useState({ show: false, title: '', message: '', type: 'warning' });
+
+    // Cerrar dropdown de transportistas al hacer clic afuera
     useEffect(() => {
         const handleClickOutside = (event) => {
             if (transportistaRef.current && !transportistaRef.current.contains(event.target)) {
@@ -71,258 +79,305 @@ const RegeneracionCOT = () => {
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
 
-    // --- Effects ---
+    // Limpiar polling al desmontar componente
     useEffect(() => {
-        cargarHojasRuta();
-        localStorage.setItem('dy_cot_rango_dias', rangoDias);
-    }, [rangoDias]);
+        return () => {
+            if (pollingRef.current) {
+                clearInterval(pollingRef.current);
+                pollingRef.current = null;
+            }
+        };
+    }, []);
 
-    // --- Computed ---
-    const hojasFiltradas = hojasRuta.filter(h => {
-        // Filtro por texto de búsqueda
-        if (!searchTerm) return true;
-        
-        const term = searchTerm.toLowerCase();
-        return (
+    // Cargar viajes cuando el usuario activa la vista alternativa de acordeón o cambia el rango
+    useEffect(() => {
+        if (searchMode === 'viajes') {
+            cargarHojasRuta(rangoDias);
+        }
+    }, [searchMode, rangoDias]);
+
+    const cargarHojasRuta = async (dias) => {
+        setLoadingHojas(true);
+        setError('');
+        try {
+            const res = await FinnegansService.buscarPorRango(dias);
+            const data = Array.isArray(res.data) ? [...res.data] : [];
+            data.sort((a, b) => {
+                const dateA = a.FECHA ? a.FECHA.split('-').reverse().join('-') : '';
+                const dateB = b.FECHA ? b.FECHA.split('-').reverse().join('-') : '';
+                return dateB.localeCompare(dateA);
+            });
+            setHojasRuta(data);
+        } catch (err) {
+            console.error('Error cargando viajes recientes:', err);
+            setError(err.response?.data?.error || 'Error cargando Hojas de Ruta vigentes de Finnegans.');
+        } finally {
+            setLoadingHojas(false);
+        }
+    };
+
+    const hojasFiltradas = useMemo(() => {
+        const term = hrSearchTerm.trim().toLowerCase();
+        if (!term) return hojasRuta;
+        return hojasRuta.filter(h =>
             String(h.DOCNROINTERNO || '').toLowerCase().includes(term) ||
             String(h.TRANSPORTISTA || '').toLowerCase().includes(term) ||
             String(h.CHOFER || '').toLowerCase().includes(term) ||
             String(h.VIAJE || '').toLowerCase().includes(term) ||
             String(h.PATENTE || '').toLowerCase().includes(term)
         );
-    });
+    }, [hojasRuta, hrSearchTerm]);
 
-    // --- Handlers ---
+    // Remitos activos según modo de búsqueda en Paso 1
+    const remitosActivos = useMemo(() => {
+        if (searchMode === 'remito') {
+            return viajeData?.remitos || [];
+        }
+        if (expandedHojaId && remitosPorHoja[expandedHojaId]) {
+            return remitosPorHoja[expandedHojaId];
+        }
+        return [];
+    }, [searchMode, viajeData, expandedHojaId, remitosPorHoja]);
 
-    const cargarHojasRuta = async () => {
-        setLoading(true);
+    const filterRemitos = (list) => {
+        const term = remitoFilter.trim().toLowerCase();
+        if (!term) return list;
+        return list.filter(r =>
+            String(r.comprobante || '').toLowerCase().includes(term) ||
+            String(r.docNroInt || '').toLowerCase().includes(term) ||
+            String(r.cliente || '').toLowerCase().includes(term) ||
+            String(r.condicionPago || '').toLowerCase().includes(term) ||
+            String(r.cae || '').toLowerCase().includes(term) ||
+            String(r.fecha || '').toLowerCase().includes(term) ||
+            String(r.importeTotal ?? '').toLowerCase().includes(term)
+        );
+    };
+
+    const remitosFiltrados = useMemo(() => filterRemitos(remitosActivos), [remitosActivos, remitoFilter]);
+
+    const selectedRemitos = useMemo(() => {
+        const idSet = new Set(selectedRemitoIds.map(String));
+        return remitosActivos.filter(r => idSet.has(String(r.id)));
+    }, [remitosActivos, selectedRemitoIds]);
+
+    const allFilteredSelected = useMemo(() => {
+        if (remitosFiltrados.length === 0) return false;
+        const idSet = new Set(selectedRemitoIds.map(String));
+        return remitosFiltrados.every(r => idSet.has(String(r.id)));
+    }, [remitosFiltrados, selectedRemitoIds]);
+
+    // --- Handlers Paso 1 ---
+
+    const handleSwitchMode = (mode) => {
+        if (mode === searchMode) return;
+        setSearchMode(mode);
         setError('');
-        try {
-            const res = await FinnegansService.buscarPorRango(rangoDias);
-            let data = Array.isArray(res.data) ? res.data : [];
-
-            // Ordenar por fecha descendente (más recientes primero)
-            // Formato esperado: DD-MM-YYYY
-            data.sort((a, b) => {
-                const dateA = a.FECHA ? a.FECHA.split('-').reverse().join('-') : '';
-                const dateB = b.FECHA ? b.FECHA.split('-').reverse().join('-') : '';
-                return dateB.localeCompare(dateA);
-            });
-
-            setHojasRuta(data);
-        } catch (err) {
-            setError('Error cargando Hojas de Ruta de Finnegans.');
-            console.error(err);
-        } finally {
-            setLoading(false);
-        }
+        setSelectedRemitoIds([]);
+        setRemitoFilter('');
     };
 
-    const toggleHoja = async (hoja) => {
-        const id = hoja.TRANSACCIONID || hoja.DOCNROINTERNO;
-        if (expandedHoja === id) {
-            setExpandedHoja(null);
-            return;
-        }
-
-        setExpandedHoja(id);
-        if (!remitosPorHoja[id]) {
-            setLoading(true);
-            try {
-                // Pasamos DOCNROINTERNO porque es el que figura en la DESCRIPCION de los remitos
-                const res = await FinnegansService.getRemitos(hoja.TRANSACCIONID || hoja.DOCNROINTERNO, hoja.FECHA);
-                setRemitosPorHoja(prev => ({ ...prev, [id]: res.data }));
-            } catch (err) {
-                console.error('Error cargando remitos:', err);
-                const isTimeout = err.code === 'ECONNABORTED' || err.message?.includes('timeout');
-                setAlertModal({
-                    show: true,
-                    title: isTimeout ? 'Tiempo Agotado' : 'Error de Conexión',
-                    message: isTimeout
-                        ? 'La respuesta de Finnegans tardó demasiado. Por favor, intenta expandir la hoja de ruta nuevamente.'
-                        : 'No pudimos obtener los remitos en este momento. Verifica tu conexión o el estado de Finnegans.',
-                    type: 'error'
-                });
-            } finally {
-                setLoading(false);
-            }
-        }
-    };
-
-    const irAConfigurar = async (hoja) => {
-        setLoading(true);
-        setError('');
-        
-        try {
-            // Asegurarse de que los remitos estén cargados para validar
-            const id = hoja.TRANSACCIONID || hoja.DOCNROINTERNO;
-            let remitos = remitosPorHoja[id];
-            
-            if (!remitos) {
-                const res = await FinnegansService.getRemitos(hoja.TRANSACCIONID || hoja.DOCNROINTERNO, hoja.FECHA);
-                remitos = res.data;
-                setRemitosPorHoja(prev => ({ ...prev, [id]: remitos }));
-            }
-
-            if (!remitos || remitos.length === 0) {
-                setAlertModal({
-                    show: true,
-                    title: 'Sin remitos',
-                    message: 'No se han encontrado remitos para solicitar la regeneración de COT en esta Hoja de Ruta.',
-                    type: 'warning'
-                });
-                return;
-            }
-
-            setSelectedHoja(hoja);
-            
-            // Cargar transportistas si no están cargados
-            if (transportistas.length === 0) {
-                setLoadingTransportistas(true);
-                try {
-                    const resT = await FinnegansService.getTransportistas();
-                    setTransportistas(resT.data || []);
-                } catch (err) {
-                    console.error('Error cargando transportistas:', err);
-                } finally {
-                    setLoadingTransportistas(false);
-                }
-            }
-
-            setCotForm(prev => ({
-                ...prev,
-                cuitTransportista: '',
-                razonSocialTransportista: '',
-                patente: '',
-                patenteAcoplado: '',
-            }));
-            setTransportistaSearch('');
-            setCurrentStep(1);
-        } catch (err) {
-            console.error('Error al preparar configuración:', err);
-            setError('Error al obtener los remitos de la hoja de ruta.');
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const validarPatente = (p) => {
-        if (!p) return true;
-        // Solo letras y números (alfanumérico)
-        return /^[A-Z0-9]+$/.test(p);
-    };
-
-    const procesarUnRemito = async (remito) => {
-        try {
-            // 1. Obtener detalle extendido del remito vía USR_ViewApiCOTMasivo
-            const resDetalle = await FinnegansService.getDetalleRemitoCOT(remito.id || remito.remitoId);
-            const filasReporte = Array.isArray(resDetalle.data) ? resDetalle.data : [resDetalle.data];
-
-            if (!filasReporte || filasReporte.length === 0 || !filasReporte[0]) {
-                throw new Error('No se pudo obtener el detalle extendido del remito.');
-            }
-
-            // 2. Agrupar productos y usar la primera fila para el cabezal
-            const primerFila = filasReporte[0];
-            const productosMapeados = filasReporte.map(fila => ({
-                codigoArba: fila.CODIGO_UNICO_PRODUCTO,
-                unidadMedida: fila.RENTAS_CODIGO_UNIDAD_MEDIDA,
-                cantidad: fila.CANTIDAD,
-                codigoPropio: fila.PROPIO_CODIGO_PRODUCTO,
-                descripcion: fila.PROPIO_DESCRIPCION_PRODUCTO,
-                unidadDescripcion: fila.PROPIO_DESCRIPCION_UNIDAD_MEDIDA,
-                cantidadAjustada: fila.CANTIDAD_AJUSTADA
-            }));
-
-            // 3. Unir con los datos del formulario (patentes, transportista)
-            // Aseguramos que los datos del formulario MANDAN sobre los de la base de datos
-            const payload = {
-                ...primerFila,
-                cuitTransportista: String(cotForm.cuitTransportista || '').replace(/-/g, '').trim(),
-                razonSocialTransportista: cotForm.razonSocialTransportista,
-                patente: cotForm.patente,
-                patenteAcoplado: cotForm.patenteAcoplado,
-                fechaPartida: cotForm.fechaPartida,
-                horaPartida: cotForm.horaPartida,
-                productos: productosMapeados
-            };
-
-            // 4. Generar y enviar a ARBA
-            const resCOT = await COTService.regenerar(payload);
-            return {
-                remitoId: remito.id || remito.remitoId,
-                comprobante: remito.comprobante,
-                success: resCOT.data.success,
-                nroCOT: resCOT.data.nroCOT,
-                error: resCOT.data.errores?.[0] 
-                    ? (resCOT.data.errores[0].codigo !== 'UNKNOWN' 
-                        ? `[${resCOT.data.errores[0].codigo}] ${resCOT.data.errores[0].descripcion}`
-                        : resCOT.data.errores[0].descripcion)
-                    : 'Error desconocido',
-                detalle: payload, // Guardamos el payload completo (Cabecera + Productos)
-                archivo: resCOT.data.archivoGenerado
-            };
-        } catch (err) {
-            console.error(`Error procesando remito ${remito.id || remito.remitoId}:`, err);
-            return {
-                remitoId: remito.id || remito.remitoId,
-                comprobante: remito.comprobante,
-                success: false,
-                error: err.response?.data?.error || err.message || 'Error inesperado',
-                detalle: null
-            };
-        }
-    };
-
-    /**
-     * Dispara la descarga de un archivo TXT en el navegador.
-     * Importante: Se usa un Blob con encoding latin1 para compatibilidad con ARBA.
-     */
-    const descargarTXT = (contenido, nombreArchivo) => {
-        try {
-            // Convertir string a Uint8Array usando latin1 (ISO-8859-1)
-            const encoder = new TextEncoder(); // UTF-8 por defecto
-            // Para latin1 real en el navegador, usamos una técnica de mapeo
-            const bytes = new Uint8Array(contenido.length);
-            for (let i = 0; i < contenido.length; i++) {
-                bytes[i] = contenido.charCodeAt(i) & 0xff;
-            }
-            
-            const blob = new Blob([bytes], { type: 'text/plain;charset=ISO-8859-1' });
-            const url = URL.createObjectURL(blob);
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = nombreArchivo || 'cot_arba.txt';
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-            URL.revokeObjectURL(url);
-        } catch (err) {
-            console.error('Error descargando el archivo:', err);
+    const handleBuscarViaje = async (e) => {
+        if (e) e.preventDefault();
+        const numero = nroRemitoInput.trim();
+        if (!numero) {
             setAlertModal({
                 show: true,
-                title: 'Error de Descarga',
-                message: 'No se pudo generar el archivo para descarga local.',
-                type: 'error'
-            });
-        }
-    };
-
-    const handlePreConfirm = () => {
-        if (!cotForm.razonSocialTransportista || !cotForm.patente || !cotForm.cuitTransportista) {
-            setAlertModal({
-                show: true,
-                title: 'Datos Faltantes',
-                message: 'Por favor, complete los campos obligatorios (Transportista, CUIT y Patente) antes de continuar.',
+                title: 'Número de Remito requerido',
+                message: 'Por favor, ingrese el número de uno de los remitos para localizar su viaje.',
                 type: 'warning'
             });
             return;
         }
-        if (!validarPatente(cotForm.patente)) {
+
+        setSearchingViaje(true);
+        setError('');
+        setViajeData(null);
+        setSelectedRemitoIds([]);
+        setRemitoFilter('');
+
+        try {
+            const res = await FinnegansService.buscarViajePorRemito(numero);
+            const data = res.data;
+            const remitos = Array.isArray(data?.remitos) ? data.remitos : [];
+
+            setViajeData(data);
+
+            const buscado = remitos.find(r => r.isSearchedRemito);
+            if (buscado) {
+                setSelectedRemitoIds([buscado.id]);
+            } else if (remitos.length === 1) {
+                setSelectedRemitoIds([remitos[0].id]);
+            }
+        } catch (err) {
+            const msg = err.response?.data?.error || 'No se pudo localizar el viaje para el remito ingresado.';
+            setError(msg);
+        } finally {
+            setSearchingViaje(false);
+        }
+    };
+
+    const handleToggleHojaAccordion = async (hoja) => {
+        const hrId = hoja.TRANSACCIONID || hoja.DOCNROINTERNO;
+        if (expandedHojaId === hrId) {
+            setExpandedHojaId(null);
+            setSelectedRemitoIds([]);
+            return;
+        }
+
+        setExpandedHojaId(hrId);
+        setSelectedRemitoIds([]);
+        setRemitoFilter('');
+        setViajeData({ hojaRuta: hoja, remitos: remitosPorHoja[hrId] || [] });
+
+        if (!remitosPorHoja[hrId]) {
+            setLoadingRemitosHrId(hrId);
+            try {
+                const res = await FinnegansService.getRemitos(hrId, hoja.FECHA);
+                const list = Array.isArray(res.data) ? res.data : [];
+                setRemitosPorHoja(prev => ({ ...prev, [hrId]: list }));
+                setViajeData({ hojaRuta: hoja, remitos: list });
+            } catch (err) {
+                console.error('Error cargando remitos de HR:', err);
+                setAlertModal({
+                    show: true,
+                    title: 'Error cargando remitos',
+                    message: err.response?.data?.error || 'No se pudieron obtener los remitos vinculados a esta Hoja de Ruta.',
+                    type: 'error'
+                });
+            } finally {
+                setLoadingRemitosHrId(null);
+            }
+        }
+    };
+
+    const toggleSelectRemito = (remitoId) => {
+        const key = String(remitoId);
+        setSelectedRemitoIds(prev => {
+            const exists = prev.some(id => String(id) === key);
+            if (exists) {
+                return prev.filter(id => String(id) !== key);
+            }
+            return [...prev, remitoId];
+        });
+    };
+
+    const handleToggleAllFiltered = () => {
+        if (remitosFiltrados.length === 0) return;
+        const filteredKeys = remitosFiltrados.map(r => String(r.id));
+
+        if (allFilteredSelected) {
+            setSelectedRemitoIds(prev => prev.filter(id => !filteredKeys.includes(String(id))));
+        } else {
+            setSelectedRemitoIds(prev => {
+                const map = new Map(prev.map(id => [String(id), id]));
+                remitosFiltrados.forEach(r => map.set(String(r.id), r.id));
+                return Array.from(map.values());
+            });
+        }
+    };
+
+    const handleAbrirPDF = async (remito) => {
+        setLoadingPdfId(remito.id);
+        try {
+            const response = await FinnegansService.getRemitoPdfBlob(remito.id, remito.docNroInt);
+            const blob = new Blob([response.data], { type: 'application/pdf' });
+            const blobUrl = URL.createObjectURL(blob);
+
+            const newWin = window.open(blobUrl, '_blank', 'noopener,noreferrer');
+            if (!newWin) {
+                const link = document.createElement('a');
+                link.href = blobUrl;
+                link.download = `Remito_${String(remito.comprobante || remito.id).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+            }
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        } catch (err) {
+            console.error('Error abriendo PDF de remito:', err);
             setAlertModal({
                 show: true,
-                title: 'Patente Inválida',
-                message: 'El formato de la patente principal no es válido. Asegúrese de ingresar solo letras y números.',
+                title: 'Error al abrir PDF',
+                message: err.response?.data?.error || 'No se pudo obtener el PDF del remito seleccionado.',
+                type: 'error'
+            });
+        } finally {
+            setLoadingPdfId(null);
+        }
+    };
+
+    const irAPasoVehiculo = async (hojaOverride = null) => {
+        if (selectedRemitos.length === 0) {
+            setAlertModal({
+                show: true,
+                title: 'Selección requerida',
+                message: 'Debe marcar al menos un remito para continuar al siguiente paso.',
+                type: 'warning'
+            });
+            return;
+        }
+
+        if (hojaOverride) {
+            setViajeData({ hojaRuta: hojaOverride, remitos: remitosActivos });
+        }
+
+        setError('');
+        setCurrentStep(1);
+
+        if (transportistas.length === 0) {
+            setLoadingTransportistas(true);
+            try {
+                const resT = await FinnegansService.getTransportistas();
+                setTransportistas(Array.isArray(resT.data) ? resT.data : []);
+            } catch (err) {
+                console.error('Error cargando transportistas:', err);
+            } finally {
+                setLoadingTransportistas(false);
+            }
+        }
+    };
+
+    // --- Handlers Paso 2 ---
+
+    const validarFormularioTransporte = () => {
+        const cuit = String(cotForm.cuitTransportista || '').replace(/\D/g, '');
+        const razonSocial = String(cotForm.razonSocialTransportista || '').trim();
+        const patente = String(cotForm.patente || '').toUpperCase().trim();
+        const patenteAcoplado = String(cotForm.patenteAcoplado || '').toUpperCase().trim();
+        const fechaPartida = String(cotForm.fechaPartida || '').trim();
+        const horaPartida = String(cotForm.horaPartida || '').trim();
+
+        if (!razonSocial || !cuit || !patente || !fechaPartida || !horaPartida) {
+            return 'Complete todos los campos obligatorios: Transportista, CUIT, Patente Camión, Fecha y Hora de Partida.';
+        }
+        if (cuit.length !== 11) {
+            return 'El CUIT del transportista debe contener exactamente 11 dígitos numéricos.';
+        }
+        if (!/^[A-Z0-9]{6,7}$/.test(patente)) {
+            return 'La Patente Camión debe tener 6 o 7 caracteres alfanuméricos sin espacios ni guiones (ej: ABC123 o AA123BB).';
+        }
+        if (patenteAcoplado && !/^[A-Z0-9]{6,7}$/.test(patenteAcoplado)) {
+            return 'La Patente Acoplado debe tener 6 o 7 caracteres alfanuméricos sin espacios ni guiones.';
+        }
+        if (!/^\d{4}$/.test(horaPartida)) {
+            return 'La Hora de Partida debe tener 4 dígitos en formato HHmm (ej: 0830).';
+        }
+        const hh = parseInt(horaPartida.substring(0, 2), 10);
+        const mm = parseInt(horaPartida.substring(2, 4), 10);
+        if (hh > 23 || mm > 59) {
+            return 'La Hora de Partida ingresada no es válida (debe estar entre 0000 y 2359).';
+        }
+
+        return null;
+    };
+
+    const handlePreConfirm = () => {
+        const errMsg = validarFormularioTransporte();
+        if (errMsg) {
+            setAlertModal({
+                show: true,
+                title: 'Validación de Datos Obligatorios',
+                message: errMsg,
                 type: 'warning'
             });
             return;
@@ -331,550 +386,877 @@ const RegeneracionCOT = () => {
         setShowConfirmModal(true);
     };
 
-    const enviarBatchARBA = async () => {
-        const id = selectedHoja.TRANSACCIONID || selectedHoja.DOCNROINTERNO;
-        const remitos = remitosPorHoja[id] || [];
+    // --- Handlers Paso 3: Lote Playwright + Polling + Cancelación ---
 
-        if (remitos.length === 0) {
-            setError('No hay remitos para procesar en esta Hoja de Ruta.');
-            return;
-        }
-
+    const iniciarProcesoRegeneracion = async () => {
         setShowConfirmModal(false);
-        setProcessingBatch(true);
-        
-        // Inicializar la grilla con todos los remitos en estado pendiente
-        const initialResults = remitos.map(r => ({
-            remitoId: r.id || r.remitoId,
-            comprobante: r.comprobante,
-            success: false,
-            pending: true,
-            error: null
-        }));
-        setBatchResults(initialResults);
-        
-        setCurrentBatchIndex(0);
-        setCurrentStep(2); 
+        setStartingJob(true);
+        setCancellingJob(false);
+        setError('');
 
-        for (let i = 0; i < remitos.length; i++) {
-            const remito = remitos[i];
-            setCurrentBatchIndex(i);
-            const resultado = await procesarUnRemito(remito);
-            
-            setBatchResults(prev => {
-                const copy = [...prev];
-                copy[i] = { ...resultado, pending: false };
-                return copy;
+        try {
+            const payload = {
+                hojaRuta: viajeData?.hojaRuta || {},
+                transporte: {
+                    ...cotForm,
+                    cuitTransportista: String(cotForm.cuitTransportista || '').replace(/\D/g, ''),
+                    patente: String(cotForm.patente || '').toUpperCase().trim(),
+                    patenteAcoplado: String(cotForm.patenteAcoplado || '').toUpperCase().trim()
+                },
+                remitos: selectedRemitos,
+                humanSimulation
+            };
+
+            const startRes = await COTService.iniciarLote(payload);
+            const { jobId } = startRes.data;
+
+            setJobState({
+                jobId,
+                status: 'running',
+                percent: 2,
+                currentStepDescription: 'Proceso iniciado en segundo plano...',
+                currentRemitoIndex: 0,
+                totalRemitos: selectedRemitos.length,
+                cancelled: false,
+                cancelledAtStep: null,
+                results: [],
+                emailSummary: { sent: false, recipients: [], error: null }
             });
-        }
+            setCurrentStep(2);
 
-        setProcessingBatch(false);
+            if (pollingRef.current) clearInterval(pollingRef.current);
+
+            const pollEstado = async () => {
+                try {
+                    const statusRes = await COTService.obtenerEstadoLote(jobId);
+                    const state = statusRes.data;
+                    setJobState(state);
+                    if (state.status === 'completed' || state.status === 'cancelled' || state.status === 'error') {
+                        clearInterval(pollingRef.current);
+                        pollingRef.current = null;
+                        setCancellingJob(false);
+                    }
+                } catch (pollErr) {
+                    console.error('Error consultando progreso del lote:', pollErr);
+                }
+            };
+
+            await pollEstado();
+            pollingRef.current = setInterval(pollEstado, 1000);
+        } catch (err) {
+            const msg = err.response?.data?.error || 'No se pudo iniciar la regeneración masiva.';
+            setError(msg);
+        } finally {
+            setStartingJob(false);
+        }
     };
 
-    const reintentarRemito = async (index) => {
-        const resultOriginal = batchResults[index];
-        if (resultOriginal.success) return;
-
-        setRetryingIndex(index);
-        const nuevoResultado = await procesarUnRemito(resultOriginal);
-        
-        setBatchResults(prev => {
-            const copy = [...prev];
-            copy[index] = nuevoResultado;
-            return copy;
-        });
-        setRetryingIndex(null);
+    const handleCancelarProceso = async () => {
+        if (!jobState?.jobId || cancellingJob) return;
+        setCancellingJob(true);
+        try {
+            await COTService.cancelarLote(jobState.jobId);
+            const statusRes = await COTService.obtenerEstadoLote(jobState.jobId);
+            setJobState(statusRes.data);
+        } catch (err) {
+            console.error('Error solicitando cancelación:', err);
+            setAlertModal({
+                show: true,
+                title: 'Error al cancelar',
+                message: err.response?.data?.error || 'No se pudo enviar la solicitud de cancelación.',
+                type: 'error'
+            });
+            setCancellingJob(false);
+        }
     };
 
     const resetFlow = () => {
+        if (pollingRef.current) {
+            clearInterval(pollingRef.current);
+            pollingRef.current = null;
+        }
         setCurrentStep(0);
-        setSelectedHoja(null);
-        setBatchResults([]);
+        setJobState(null);
+        setViajeData(null);
+        setSelectedRemitoIds([]);
+        setExpandedHojaId(null);
+        setRemitoFilter('');
+        setNroRemitoInput('');
+        setCancellingJob(false);
         setError('');
     };
 
-    // --- Render Helpers ---
+    const formatMoney = (val) => {
+        if (val === null || val === undefined || val === '') return '-';
+        const num = Number(val);
+        if (isNaN(num)) return String(val);
+        return `$ ${num.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    };
 
-    const renderRangoSelector = () => (
-        <div style={{ marginBottom: '24px' }}>
-            <div style={{
-                display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px',
-                background: 'var(--surface-hover)', padding: '12px 20px', borderRadius: 'var(--radius-lg)',
-                border: '1px solid var(--border)'
-            }}>
-                <Calendar size={18} style={{ color: 'var(--dy-red)' }} />
-                <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>Ver Hojas de Ruta de los últimos:</span>
-                <select
-                    value={rangoDias}
-                    onChange={(e) => setRangoDias(parseInt(e.target.value))}
-                    className="dy-select"
-                >
-                    {[1, 2, 3, 5, 10, 15, 30].map(d => (
-                        <option key={d} value={d}>{d} días</option>
-                    ))}
-                </select>
-                <div style={{ marginLeft: 'auto' }}>
-                    <Button variant="ghost" size="sm" onClick={cargarHojasRuta} loading={loading}>
-                        <RefreshCcw size={14} /> Refrescar
+    const isJobRunning = jobState?.status === 'running';
+    const isJobCancelled = jobState?.status === 'cancelled';
+
+    const jobMetrics = useMemo(() => {
+        const results = jobState?.results || [];
+        return {
+            total: results.length || jobState?.totalRemitos || 0,
+            exitosos: results.filter(r => r.success).length,
+            fallidos: results.filter(r => !r.success && r.status !== 'cancelled' && r.status !== 'skipped' && !r.pending).length,
+            canceladosUOmitidos: results.filter(r => r.status === 'cancelled' || r.status === 'skipped').length
+        };
+    }, [jobState]);
+
+    // Render reutilizable de la grilla de selección de remitos (usada tanto en búsqueda directa como dentro del acordeón)
+    const renderRemitosSelectionGrid = (remitosList, onNextClick) => (
+        <>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
+                <div style={{ position: 'relative', flex: '1 1 260px' }}>
+                    <Search size={16} style={{ position: 'absolute', left: '14px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+                    <input
+                        type="text"
+                        placeholder="Filtrar por Nro. Remito, Cliente, Doc. Interno, CAE o Importe..."
+                        value={remitoFilter}
+                        onChange={(e) => setRemitoFilter(e.target.value)}
+                        style={{ paddingLeft: '40px', width: '100%' }}
+                    />
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                    <span className="badge badge-info">
+                        {selectedRemitos.length} de {remitosList.length} seleccionados
+                    </span>
+                    <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={handleToggleAllFiltered}
+                        style={{ border: '1px solid var(--border)' }}
+                    >
+                        {allFilteredSelected ? <CheckSquare size={16} /> : <Square size={16} />}
+                        {allFilteredSelected ? 'Desmarcar Todos' : 'Marcar Todos'}
                     </Button>
                 </div>
             </div>
 
-            <div style={{ position: 'relative' }}>
-                <Search size={18} style={{ position: 'absolute', left: '16px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
-                <input
-                    type="text"
-                    placeholder="Filtrar por HR, Transportista, Chofer, Viaje o Patente..."
-                    value={searchTerm}
-                    onChange={(e) => setSearchTerm(e.target.value)}
-                    style={{ paddingLeft: '48px', width: '100%' }}
-                />
-            </div>
-        </div>
-    );
-
-    const renderAccordion = () => (
-        <div className="dy-accordion-list">
-            {hojasFiltradas.map((hoja, i) => {
-                const id = hoja.TRANSACCIONID || hoja.DOCNROINTERNO;
-                const isExpanded = expandedHoja === id;
-
-                return (
-                    <div key={id} className={`dy-accordion ${isExpanded ? 'expanded' : ''}`}>
-                        <div className="dy-accordion-header">
-                            <div className="dy-accordion-info" onClick={() => toggleHoja(hoja)} style={{ cursor: 'pointer', flex: 1 }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                                    <span className="dy-accordion-title">{hoja.DOCNROINTERNO}</span>
-                                    <span className="badge badge-outline">ID: {hoja.TRANSACCIONID}</span>
-                                    <span className="badge badge-outline">{hoja.FECHA}</span>
-                                    <span className={`badge ${hoja.ESTADOHR === 'Pendiente' ? 'badge-warning' : 'badge-info'}`}>
-                                        {hoja.ESTADOHR || 'S/E'}
-                                    </span>
-                                </div>
-                                <div className="dy-accordion-subtitle">
-                                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 16px' }}>
-                                        <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }} title="Transportista">
-                                            <Truck size={14} /> {hoja.TRANSPORTISTA}
-                                        </span>
-                                        <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }} title="Patente Vehículo">
-                                            <Package size={14} /> {hoja.PATENTE || 'S/P'}
-                                        </span>
-                                        {hoja.CHOFER && (
-                                            <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }} title="Chofer">
-                                                <User size={14} /> {hoja.CHOFER}
-                                            </span>
-                                        )}
-                                        {hoja.VIAJE && (
-                                            <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }} title="Detalle del Viaje">
-                                                <MapPin size={14} /> {hoja.VIAJE}
-                                            </span>
-                                        )}
-                                    </div>
-                                </div>
-                            </div>
-                            <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '16px' }}>
-                                <Button size="sm" onClick={(e) => { e.stopPropagation(); irAConfigurar(hoja); }}>
-                                    Regenerar COT
-                                </Button>
-                                <div onClick={() => toggleHoja(hoja)} style={{ cursor: 'pointer', display: 'flex' }}>
-                                    {isExpanded ? <ChevronUp size={20} title="Contraer" /> : <ChevronDown size={20} title="Expandir" />}
-                                </div>
-                            </div>
-                        </div>
-
-                        {isExpanded && (
-                            <div className="dy-accordion-body">
-                                {loading && !remitosPorHoja[id] ? (
-                                    <div className="loader-inline">Cargando remitos...</div>
-                                ) : (
-                                    <div className="remitos-list">
-                                        <table className="results-table-sm">
-                                            <thead>
-                                                <tr>
-                                                    <th>Transacción ID</th>
-                                                    <th>Cliente</th>
-                                                    <th>Comprobante</th>
-                                                    <th>Fecha</th>
-                                                    <th>Estado</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {(remitosPorHoja[id] || []).map((remito, idx) => {
-                                                    return (
-                                                        <tr key={idx}>
-                                                            <td style={{ fontWeight: 700 }}>{remito.id}</td>
-                                                            <td>{remito.cliente}</td>
-                                                            <td>{remito.comprobante}</td>
-                                                            <td>{remito.fecha}</td>
-                                                            <td>
-                                                                <span className="badge badge-outline">{remito.pedidoTipo}</span>
-                                                            </td>
-                                                        </tr>
-                                                    );
-                                                })}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                )}
-                            </div>
+            <div style={{ overflowX: 'auto' }}>
+                <table className="results-table">
+                    <thead>
+                        <tr>
+                            <th style={{ width: '48px', textAlign: 'center' }}>
+                                <input
+                                    type="checkbox"
+                                    className="dy-checkbox"
+                                    checked={allFilteredSelected}
+                                    onChange={handleToggleAllFiltered}
+                                    title={allFilteredSelected ? 'Desmarcar visibles' : 'Marcar visibles'}
+                                />
+                            </th>
+                            <th>Nro. Remito</th>
+                            <th>Doc. Interno</th>
+                            <th>Cliente</th>
+                            <th>Fecha</th>
+                            <th style={{ textAlign: 'center' }}>Ítems</th>
+                            <th style={{ textAlign: 'right' }}>Importe</th>
+                            <th style={{ textAlign: 'right' }}>PDF</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {remitosFiltrados.length === 0 ? (
+                            <tr>
+                                <td colSpan={8} style={{ textAlign: 'center', padding: '24px', color: 'var(--text-muted)' }}>
+                                    No hay remitos que coincidan con el filtro ingresado.
+                                </td>
+                            </tr>
+                        ) : (
+                            remitosFiltrados.map((remito) => {
+                                const isChecked = selectedRemitoIds.some(id => String(id) === String(remito.id));
+                                return (
+                                    <tr
+                                        key={remito.id}
+                                        className={isChecked ? 'selected' : ''}
+                                        onClick={() => toggleSelectRemito(remito.id)}
+                                    >
+                                        <td style={{ textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
+                                            <input
+                                                type="checkbox"
+                                                className="dy-checkbox"
+                                                checked={isChecked}
+                                                onChange={() => toggleSelectRemito(remito.id)}
+                                            />
+                                        </td>
+                                        <td style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>
+                                            {remito.comprobante || '-'}
+                                            {remito.isSearchedRemito && (
+                                                <span className="badge badge-warning" style={{ marginLeft: '8px', fontSize: '0.65rem' }}>
+                                                    Buscado
+                                                </span>
+                                            )}
+                                        </td>
+                                        <td style={{ fontSize: '0.85rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                                            {remito.docNroInt || '-'}
+                                        </td>
+                                        <td>{remito.cliente}</td>
+                                        <td style={{ whiteSpace: 'nowrap' }}>{remito.fecha || '-'}</td>
+                                        <td style={{ textAlign: 'center' }}>{remito.cantidadItems ?? '-'}</td>
+                                        <td style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                                            {formatMoney(remito.importeTotal)}
+                                        </td>
+                                        <td style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
+                                            <Button
+                                                type="button"
+                                                size="sm"
+                                                variant="ghost"
+                                                loading={loadingPdfId === remito.id}
+                                                onClick={() => handleAbrirPDF(remito)}
+                                                title="Abrir Remito en PDF"
+                                                style={{ border: '1px solid var(--border)' }}
+                                            >
+                                                <ExternalLink size={14} /> PDF
+                                            </Button>
+                                        </td>
+                                    </tr>
+                                );
+                            })
                         )}
-                    </div>
-                );
-            })}
-        </div>
-    );
+                    </tbody>
+                </table>
+            </div>
 
-    // --- Final Render ---
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '24px' }}>
+                <Button
+                    type="button"
+                    size="lg"
+                    disabled={selectedRemitos.length === 0}
+                    onClick={onNextClick}
+                >
+                    Siguiente ({selectedRemitos.length}) <ArrowRight size={18} />
+                </Button>
+            </div>
+        </>
+    );
 
     return (
         <div className="card-anim">
-            <header style={{ marginBottom: '32px' }}>
+            <header style={{ marginBottom: '28px' }}>
                 <h1 style={{ fontSize: '2.4rem', fontWeight: '900' }}>
                     Regeneración de COT<span style={{ color: 'var(--dy-red)' }}>.</span>
                 </h1>
+                <p style={{ color: 'var(--text-muted)', marginTop: '6px' }}>
+                    Busque un remito o explore los viajes vigentes de los últimos 5 días para seleccionar los comprobantes a regenerar.
+                </p>
             </header>
 
             {/* Stepper */}
             <div className="stepper">
-                {STEPS.map((step, i) => (
-                    <React.Fragment key={i}>
-                        <div className={`stepper-step 
-                            ${i === currentStep ? 'active' : ''} 
-                            ${i < currentStep || (i === 2 && batchResults.length > 0 && !processingBatch) ? 'completed' : ''}
-                        `}>
-                            <div className="stepper-circle">
-                                {(i < currentStep || (i === 2 && batchResults.length > 0 && !processingBatch)) ? <CheckCircle size={20} /> : i + 1}
+                {STEPS.map((step, i) => {
+                    const isCompleted = i < currentStep || (i === 2 && jobState && !isJobRunning && jobState.status === 'completed');
+                    const isActive = i === currentStep && !isCompleted;
+                    return (
+                        <React.Fragment key={i}>
+                            <div className={`stepper-step ${isActive ? 'active' : ''} ${isCompleted ? 'completed' : ''}`}>
+                                <div className="stepper-circle">
+                                    {isCompleted ? <CheckCircle size={20} /> : i + 1}
+                                </div>
+                                <span className="stepper-label">{step.label}</span>
                             </div>
-                            <span className="stepper-label">{step.label}</span>
-                        </div>
-                        {i < STEPS.length - 1 && (
-                            <div className={`stepper-connector ${i < currentStep ? 'active' : ''}`} />
-                        )}
-                    </React.Fragment>
-                ))}
+                            {i < STEPS.length - 1 && (
+                                <div className={`stepper-connector ${i < currentStep ? 'active' : ''}`} />
+                            )}
+                        </React.Fragment>
+                    );
+                })}
             </div>
 
-            {/* Error Banner */}
             {error && (
                 <div className="error-banner">
-                    <AlertCircle size={20} />
+                    <AlertCircle size={20} style={{ flexShrink: 0 }} />
                     <span>{error}</span>
                 </div>
             )}
 
-            {/* STEP 0: Selección */}
+            {/* ================================================================= */}
+            {/* PASO 1: BUSCAR POR REMITO (DEFAULT) O LISTADO VIAJES (ACORDEÓN)   */}
+            {/* ================================================================= */}
             {currentStep === 0 && (
                 <Card>
-                    {renderRangoSelector()}
-                    {hojasRuta.length > 0 ? renderAccordion() : (
-                        <div className="empty-state">
-                            <Truck size={48} style={{ opacity: 0.2, marginBottom: '16px' }} />
-                            <h3>No se encontraron Hojas de Ruta</h3>
-                            <p>Intente ampliando el rango de días o verificando la conexión.</p>
+                    {/* Selector de modo de búsqueda */}
+                    <div style={{
+                        display: 'flex',
+                        gap: '10px',
+                        flexWrap: 'wrap',
+                        marginBottom: '24px',
+                        paddingBottom: '18px',
+                        borderBottom: '1px solid var(--border)'
+                    }}>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant={searchMode === 'remito' ? 'primary' : 'secondary'}
+                            onClick={() => handleSwitchMode('remito')}
+                            style={{ border: '1px solid var(--border)' }}
+                        >
+                            <Search size={16} /> Buscar por Nro. de Remito
+                        </Button>
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant={searchMode === 'viajes' ? 'primary' : 'secondary'}
+                            onClick={() => handleSwitchMode('viajes')}
+                            style={{ border: '1px solid var(--border)' }}
+                        >
+                            <List size={16} /> Ver Viajes Vigentes (hasta 5 días)
+                        </Button>
+                    </div>
+
+                    {/* MODO A (DEFAULT): BÚSQUEDA POR REMITO */}
+                    {searchMode === 'remito' && (
+                        <>
+                            <form onSubmit={handleBuscarViaje} style={{ marginBottom: '24px' }}>
+                                <div className="form-section-title">
+                                    <Search size={16} /> 1. Buscar Viaje por Número de Remito
+                                </div>
+                                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'flex-end' }}>
+                                    <div style={{ flex: '1 1 280px' }}>
+                                        <label style={{ fontSize: '0.875rem', color: 'var(--text-muted)', fontWeight: 500, display: 'block', marginBottom: '8px' }}>
+                                            Número de Remito *
+                                        </label>
+                                        <input
+                                            type="text"
+                                            placeholder="Ej: 00500066, 0005-00500066, R-0005-00500066 o REMVTA - 181414"
+                                            value={nroRemitoInput}
+                                            onChange={(e) => setNroRemitoInput(e.target.value)}
+                                            style={{ width: '100%' }}
+                                            disabled={searchingViaje}
+                                        />
+                                    </div>
+                                    <Button type="submit" size="md" loading={searchingViaje} style={{ minHeight: '48px' }}>
+                                        <Search size={18} /> Buscar Viaje
+                                    </Button>
+                                </div>
+                            </form>
+
+                            {searchingViaje && (
+                                <div className="loader-inline" style={{ padding: '32px' }}>
+                                    Consultando Finnegans para localizar el remito y su Hoja de Ruta...
+                                </div>
+                            )}
+
+                            {viajeData && !searchingViaje && (
+                                <>
+                                    <div className="dy-trip-banner">
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
+                                            <span style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--primary)' }}>
+                                                {viajeData.hojaRuta?.DOCNROINTERNO}
+                                            </span>
+                                            <span className="badge badge-info">{viajeData.hojaRuta?.FECHA || '-'}</span>
+                                            <span className="badge badge-warning">{viajeData.hojaRuta?.ESTADOHR || 'S/E'}</span>
+                                        </div>
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px 20px', fontSize: '0.88rem', color: 'var(--text-muted)' }}>
+                                            {viajeData.hojaRuta?.VIAJE && (
+                                                <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                                    <MapPin size={14} /> <strong>Viaje:</strong> {viajeData.hojaRuta.VIAJE}
+                                                </span>
+                                            )}
+                                            <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                                <Truck size={14} /> <strong>Transportista actual:</strong> {viajeData.hojaRuta?.TRANSPORTISTA || '-'}
+                                            </span>
+                                            {viajeData.hojaRuta?.PATENTE && (
+                                                <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                                    <Package size={14} /> <strong>Patente actual:</strong> {viajeData.hojaRuta.PATENTE}
+                                                </span>
+                                            )}
+                                            {viajeData.hojaRuta?.CHOFER && (
+                                                <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                                    <User size={14} /> <strong>Chofer:</strong> {viajeData.hojaRuta.CHOFER}
+                                                </span>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    {renderRemitosSelectionGrid(remitosActivos, () => irAPasoVehiculo())}
+                                </>
+                            )}
+
+                            {!viajeData && !searchingViaje && (
+                                <div style={{ textAlign: 'center', padding: '42px 16px', color: 'var(--text-muted)' }}>
+                                    <FileText size={44} style={{ opacity: 0.25, marginBottom: '12px' }} />
+                                    <h3 style={{ marginBottom: '6px' }}>Ingrese un número de remito para comenzar</h3>
+                                    <p style={{ fontSize: '0.92rem' }}>
+                                        También puede cambiar a <strong>&quot;Ver Viajes Vigentes (hasta 5 días)&quot;</strong> para seleccionar desde el listado de hojas de ruta.
+                                    </p>
+                                </div>
+                            )}
+                        </>
+                    )}
+
+                    {/* MODO B (ALTERNATIVO): ACORDEÓN DE VIAJES VIGENTES HASTA 5 DÍAS */}
+                    {searchMode === 'viajes' && (
+                        <div>
+                            <div style={{
+                                display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap',
+                                marginBottom: '16px', background: 'var(--surface-hover)',
+                                padding: '12px 18px', borderRadius: '14px', border: '1px solid var(--border)'
+                            }}>
+                                <Calendar size={18} style={{ color: 'var(--dy-red)' }} />
+                                <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>Viajes vigentes de los últimos:</span>
+                                <select
+                                    value={rangoDias}
+                                    onChange={(e) => {
+                                        setExpandedHojaId(null);
+                                        setSelectedRemitoIds([]);
+                                        setRangoDias(parseInt(e.target.value, 10));
+                                    }}
+                                    className="dy-select"
+                                >
+                                    {[1, 2, 3, 5].map(d => (
+                                        <option key={d} value={d}>{d} {d === 1 ? 'día' : 'días'}</option>
+                                    ))}
+                                </select>
+                                <div style={{ marginLeft: 'auto' }}>
+                                    <Button type="button" variant="ghost" size="sm" onClick={() => cargarHojasRuta(rangoDias)} loading={loadingHojas}>
+                                        <RefreshCcw size={14} /> Refrescar
+                                    </Button>
+                                </div>
+                            </div>
+
+                            <div style={{ position: 'relative', marginBottom: '20px' }}>
+                                <Search size={18} style={{ position: 'absolute', left: '16px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+                                <input
+                                    type="text"
+                                    placeholder="Filtrar viajes por HR, Transportista, Chofer, Viaje o Patente..."
+                                    value={hrSearchTerm}
+                                    onChange={(e) => setHrSearchTerm(e.target.value)}
+                                    style={{ paddingLeft: '48px', width: '100%' }}
+                                />
+                            </div>
+
+                            {loadingHojas ? (
+                                <div className="loader-inline" style={{ padding: '32px' }}>
+                                    Consultando viajes vigentes en Finnegans...
+                                </div>
+                            ) : hojasFiltradas.length === 0 ? (
+                                <div style={{ textAlign: 'center', padding: '42px 16px', color: 'var(--text-muted)' }}>
+                                    <Truck size={44} style={{ opacity: 0.25, marginBottom: '12px' }} />
+                                    <h3>No se encontraron viajes</h3>
+                                    <p style={{ fontSize: '0.92rem' }}>Intente ampliando el rango de días o ajustando el filtro.</p>
+                                </div>
+                            ) : (
+                                <div className="dy-accordion-list">
+                                    {hojasFiltradas.map((hoja) => {
+                                        const hrId = hoja.TRANSACCIONID || hoja.DOCNROINTERNO;
+                                        const isExpanded = expandedHojaId === hrId;
+                                        const remitosHr = remitosPorHoja[hrId] || [];
+
+                                        return (
+                                            <div key={hrId} className={`dy-accordion ${isExpanded ? 'expanded' : ''}`}>
+                                                <div className="dy-accordion-header" onClick={() => handleToggleHojaAccordion(hoja)}>
+                                                    <div className="dy-accordion-info" style={{ flex: 1 }}>
+                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                                                            <span className="dy-accordion-title">{hoja.DOCNROINTERNO}</span>
+                                                            <span className="badge badge-info">{hoja.FECHA}</span>
+                                                            <span className={`badge ${hoja.ESTADOHR === 'Pendiente' ? 'badge-warning' : 'badge-info'}`}>
+                                                                {hoja.ESTADOHR || 'S/E'}
+                                                            </span>
+                                                        </div>
+                                                        <div className="dy-accordion-subtitle" style={{ flexWrap: 'wrap', gap: '8px 16px' }}>
+                                                            <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                                                <Truck size={14} /> {hoja.TRANSPORTISTA || '-'}
+                                                            </span>
+                                                            <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                                                <Package size={14} /> {hoja.PATENTE || 'S/P'}
+                                                            </span>
+                                                            {hoja.CHOFER && (
+                                                                <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                                                    <User size={14} /> {hoja.CHOFER}
+                                                                </span>
+                                                            )}
+                                                            {hoja.VIAJE && (
+                                                                <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                                                    <MapPin size={14} /> {hoja.VIAJE}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                    <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                                        {isExpanded ? <ChevronUp size={20} /> : <ChevronDown size={20} />}
+                                                    </div>
+                                                </div>
+
+                                                {isExpanded && (
+                                                    <div className="dy-accordion-body" style={{ paddingTop: '18px' }}>
+                                                        {loadingRemitosHrId === hrId ? (
+                                                            <div className="loader-inline">Cargando remitos del viaje...</div>
+                                                        ) : remitosHr.length === 0 ? (
+                                                            <div className="loader-inline">Este viaje no posee remitos asociados.</div>
+                                                        ) : (
+                                                            renderRemitosSelectionGrid(remitosHr, () => irAPasoVehiculo(hoja))
+                                                        )}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            )}
                         </div>
                     )}
                 </Card>
             )}
 
-            {/* STEP 1: Formulario y Envío */}
+            {/* ================================================================= */}
+            {/* PASO 2: VEHÍCULO Y TRANSPORTISTA + GRILLA DE SELECCIONADOS        */}
+            {/* ================================================================= */}
             {currentStep === 1 && (
                 <Card>
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: '24px' }}>
-                        <Button variant="ghost" onClick={resetFlow} disabled={processingBatch}>
-                            <ArrowLeft size={18} /> Volver
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '24px' }}>
+                        <div>
+                            <span className="badge badge-info">{viajeData?.hojaRuta?.DOCNROINTERNO}</span>
+                            {viajeData?.hojaRuta?.VIAJE && (
+                                <span style={{ marginLeft: '10px', fontSize: '0.9rem', color: 'var(--text-muted)' }}>
+                                    {viajeData.hojaRuta.VIAJE}
+                                </span>
+                            )}
+                        </div>
+                        <Button variant="ghost" onClick={() => setCurrentStep(0)} disabled={startingJob}>
+                            <ArrowLeft size={18} /> Volver a Selección
                         </Button>
                     </div>
 
-                    <>
-                            <div className="form-grid" style={{ marginBottom: '32px' }}>
-                                <div className="form-section" style={{ gridColumn: 'span 2' }}>
-                                    <div className="form-section-title">
-                                        <Truck size={16} /> Vehículo y Transportista
-                                    </div>
-                                    
-                                    {/* Fila 1: Transportista y CUIT */}
-                                    <div className="form-grid" style={{ marginBottom: '1.5rem' }}>
-                                        <div className="dy-form-group" style={{ position: 'relative' }} ref={transportistaRef}>
-                                            <label className="dy-label">Transportista *</label>
-                                            <input
-                                                type="text"
-                                                className="dy-input"
-                                                placeholder="Buscar transportista..."
-                                                value={transportistaSearch}
-                                                onChange={(e) => {
-                                                    setTransportistaSearch(e.target.value);
-                                                    setShowTransportistas(true);
-                                                    setCotForm(prev => ({ ...prev, razonSocialTransportista: 'PERSONALIZADO' }));
-                                                }}
-                                                onFocus={() => setShowTransportistas(true)}
-                                                disabled={loadingTransportistas}
-                                                style={{ width: '100%' }}
-                                            />
-                                            {loadingTransportistas && <span style={{fontSize: '0.7rem', color: 'var(--dy-red)'}}>Cargando transportistas...</span>}
-                                            
-                                            {showTransportistas && (
-                                                <div style={{
-                                                    position: 'absolute',
-                                                    top: '100%',
-                                                    left: 0,
-                                                    right: 0,
-                                                    maxHeight: '200px',
-                                                    overflowY: 'auto',
-                                                    background: 'var(--surface)',
-                                                    border: '1px solid var(--border)',
-                                                    borderRadius: 'var(--radius)',
-                                                    zIndex: 10,
-                                                    boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.1)'
-                                                }}>
-                                                    {transportistas
-                                                        .filter(t => t.nombre.toLowerCase().includes(transportistaSearch.toLowerCase()) || (t.cuit && t.cuit.includes(transportistaSearch)))
-                                                        .map(t => (
-                                                            <div 
-                                                                key={t.codigo}
-                                                                style={{
-                                                                    padding: '8px 12px',
-                                                                    cursor: 'pointer',
-                                                                    borderBottom: '1px solid var(--border-light)'
-                                                                }}
-                                                                onClick={() => {
-                                                                    setTransportistaSearch(t.nombre);
-                                                                    setCotForm({
-                                                                        ...cotForm,
-                                                                        razonSocialTransportista: t.razonSocial,
-                                                                        cuitTransportista: t.cuit ? t.cuit.replace(/\D/g, '') : ''
-                                                                    });
-                                                                    setShowTransportistas(false);
-                                                                }}
-                                                                onMouseEnter={(e) => e.currentTarget.style.background = 'var(--surface-hover)'}
-                                                                onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-                                                            >
-                                                                {t.nombre.length > 30 ? `${t.nombre.substring(0, 30)}...` : t.nombre} {t.cuit ? `(${t.cuit})` : ''}
-                                                            </div>
-                                                        ))}
-                                                </div>
-                                            )}
-                                        </div>
+                    <div className="form-section">
+                        <div className="form-section-title">
+                            <Truck size={16} /> Datos de Vehículo y Transportista
+                        </div>
 
-                                        <div className="dy-form-group">
-                                            <label className="dy-label">CUIT Transportista *</label>
-                                            <input
-                                                type="text"
-                                                className="dy-input"
-                                                placeholder="Ej: 30123456789"
-                                                value={cotForm.cuitTransportista}
-                                                onChange={(e) => {
-                                                    const cuit = e.target.value.replace(/\D/g, '');
-                                                    let t = transportistas.find(item => item.cuit && item.cuit.replace(/\D/g, '') === cuit);
-                                                    setCotForm({
-                                                        ...cotForm,
-                                                        cuitTransportista: cuit,
-                                                        razonSocialTransportista: t ? t.razonSocial : 'PERSONALIZADO'
-                                                    });
-                                                    setTransportistaSearch(t ? t.nombre : 'PERSONALIZADO');
-                                                }}
-                                                style={{ width: '100%' }}
-                                            />
-                                        </div>
-                                    </div>
-
-                                    {/* Fila 2: Patentes */}
-                                    <div className="form-grid">
-                                        <Input
-                                            label="Patente Camión *"
-                                            placeholder="ABC123"
-                                            value={cotForm.patente}
-                                            onChange={(e) => setCotForm({ ...cotForm, patente: e.target.value.toUpperCase() })}
-                                        />
-                                        <Input
-                                            label="Patente Acoplado"
-                                            placeholder="GHI789"
-                                            value={cotForm.patenteAcoplado}
-                                            onChange={(e) => setCotForm({ ...cotForm, patenteAcoplado: e.target.value.toUpperCase() })}
-                                        />
-                                    </div>
-
-                                    {/* Fila 3: Fecha y Hora de Partida */}
-                                    <div className="form-grid" style={{ marginTop: '1rem' }}>
-                                        <Input
-                                            type="date"
-                                            label="Fecha de Partida *"
-                                            value={cotForm.fechaPartida}
-                                            onChange={(e) => setCotForm({ ...cotForm, fechaPartida: e.target.value })}
-                                        />
-                                        <Input
-                                            type="text"
-                                            label="Hora de Partida (HHmm) *"
-                                            placeholder="Ej: 0830"
-                                            value={cotForm.horaPartida}
-                                            onChange={(e) => {
-                                                const val = e.target.value.replace(/\D/g, '').substring(0, 4);
-                                                setCotForm({ ...cotForm, horaPartida: val });
-                                            }}
-                                        />
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div className="form-section" style={{ marginBottom: '32px' }}>
-                                <div className="form-section-title">
-                                    <FileText size={16} /> Resumen de Remitos a Procesar
-                                </div>
-                                <p style={{ fontSize: '0.9rem', color: 'var(--text-muted)', marginBottom: '16px' }}>
-                                    Se procesarán los remitos listados a continuación pertenecientes a la Hoja de Ruta <strong>{selectedHoja?.DOCNROINTERNO}</strong>.
-                                </p>
-                                <div className="results-table-container-sm">
-                                    <table className="results-table-sm">
-                                        <thead>
-                                            <tr>
-                                                <th>Transacción ID</th>
-                                                <th>Cliente</th>
-                                                <th>Comprobante</th>
-                                                <th>Estado</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            {(remitosPorHoja[selectedHoja?.TRANSACCIONID || selectedHoja?.DOCNROINTERNO] || []).map((remito, idx) => (
-                                                <tr key={idx}>
-                                                    <td style={{ fontWeight: 700 }}>{remito.id}</td>
-                                                    <td>{remito.cliente}</td>
-                                                    <td>{remito.comprobante}</td>
-                                                    <td><span className="badge badge-outline">{remito.pedidoTipo}</span></td>
-                                                </tr>
-                                            ))}
-                                        </tbody>
-                                    </table>
-                                </div>
-                            </div>
-
-                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '16px', marginTop: '40px' }}>
-                                <Button
-                                    variant="primary"
-                                    size="lg"
-                                    style={{
-                                        background: 'linear-gradient(135deg, #e40521 0%, #b3041a 100%)',
-                                        boxShadow: '0 10px 20px rgba(228, 5, 33, 0.2)'
+                        {/* Fila 1: Transportista y CUIT */}
+                        <div className="form-grid" style={{ marginBottom: '16px' }}>
+                            <div style={{ position: 'relative' }} ref={transportistaRef}>
+                                <label style={{ fontSize: '0.875rem', color: 'var(--text-muted)', fontWeight: 500, display: 'block', marginBottom: '8px' }}>
+                                    Transportista *
+                                </label>
+                                <input
+                                    type="text"
+                                    placeholder="Buscar transportista..."
+                                    value={transportistaSearch}
+                                    onChange={(e) => {
+                                        const val = e.target.value;
+                                        setTransportistaSearch(val);
+                                        setShowTransportistas(true);
+                                        setCotForm(prev => ({ ...prev, razonSocialTransportista: val }));
                                     }}
-                                    onClick={handlePreConfirm}
-                                >
-                                    <Send size={18} /> Iniciar Regeneración Masiva
-                                </Button>
-                            </div>
-                        </>
-                </Card>
-            )}
+                                    onFocus={() => setShowTransportistas(true)}
+                                    disabled={loadingTransportistas}
+                                    style={{ width: '100%' }}
+                                />
+                                {loadingTransportistas && (
+                                    <span style={{ fontSize: '0.75rem', color: 'var(--dy-red)' }}>Cargando transportistas...</span>
+                                )}
 
-            {/* STEP 2: Regeneración COT (Progreso) */}
-            {currentStep === 2 && (
-                <Card>
-                    <div className="batch-processing-view">
-                        <div style={{ marginBottom: '24px' }}>
-                            {processingBatch && retryingIndex === null ? (
-                                <div style={{ textAlign: 'center', padding: '20px' }}>
-                                    <div className="loader-inline" style={{ marginBottom: '12px' }}></div>
-                                    <h3>Procesando remitos... ({currentBatchIndex + 1} de {(remitosPorHoja[selectedHoja?.TRANSACCIONID || selectedHoja?.DOCNROINTERNO] || []).length})</h3>
-                                </div>
-                            ) : (
-                                <div style={{ textAlign: 'center', marginBottom: '32px' }}>
-                                    <h2 style={{ color: 'var(--success)' }}>
-                                        {batchResults.every(r => r.success) ? 'Proceso Finalizado' : 'Resumen del Proceso'}
-                                    </h2>
-                                    <p>Se han procesado los remitos de la hoja de ruta.</p>
-                                </div>
-                            )}
-                        </div>
-
-                        <table className="results-table">
-                            <thead>
-                                <tr>
-                                    <th>Remito</th>
-                                    <th>Estado</th>
-                                    <th>Nro COT / Error</th>
-                                    <th style={{ textAlign: 'right' }}>Acciones</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {batchResults.map((res, idx) => (
-                                    <tr key={idx} className={retryingIndex === idx ? 'row-processing' : ''}>
-                                        <td style={{ fontWeight: 600 }}>{res.comprobante}</td>
-                                        <td>
-                                            {res.pending ? (
-                                                <span className="badge badge-outline">Pendiente</span>
-                                            ) : retryingIndex === idx ? (
-                                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--primary)' }}>
-                                                    <div className="loader-inline-xs"></div>
-                                                    <span style={{ fontSize: '0.8rem' }}>Reintentando...</span>
+                                {showTransportistas && transportistas.length > 0 && (
+                                    <div style={{
+                                        position: 'absolute',
+                                        top: '100%',
+                                        left: 0,
+                                        right: 0,
+                                        maxHeight: '220px',
+                                        overflowY: 'auto',
+                                        background: 'var(--surface)',
+                                        border: '1px solid var(--border)',
+                                        borderRadius: '14px',
+                                        zIndex: 30,
+                                        boxShadow: 'var(--shadow-lg)'
+                                    }}>
+                                        {transportistas
+                                            .filter(t =>
+                                                t.nombre.toLowerCase().includes(transportistaSearch.toLowerCase()) ||
+                                                (t.cuit && t.cuit.includes(transportistaSearch))
+                                            )
+                                            .slice(0, 40)
+                                            .map(t => (
+                                                <div
+                                                    key={t.codigo}
+                                                    style={{
+                                                        padding: '10px 14px',
+                                                        cursor: 'pointer',
+                                                        borderBottom: '1px solid var(--border)',
+                                                        fontSize: '0.9rem'
+                                                    }}
+                                                    onClick={() => {
+                                                        setTransportistaSearch(t.nombre);
+                                                        setCotForm(prev => ({
+                                                            ...prev,
+                                                            razonSocialTransportista: t.razonSocial,
+                                                            cuitTransportista: t.cuit ? t.cuit.replace(/\D/g, '') : ''
+                                                        }));
+                                                        setShowTransportistas(false);
+                                                    }}
+                                                    onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
+                                                    onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
+                                                >
+                                                    <strong>{t.nombre}</strong> {t.cuit ? <span style={{ color: 'var(--text-muted)' }}>({t.cuit})</span> : ''}
                                                 </div>
-                                            ) : res.success ? (
-                                                <span className="badge badge-success">Éxito</span>
-                                            ) : (
-                                                <span className="badge badge-error">Error</span>
-                                            )}
-                                        </td>
-                                        <td style={{ fontSize: '0.9rem' }}>
-                                            {res.pending ? (
-                                                <span style={{ color: 'var(--text-muted)' }}>Esperando...</span>
-                                            ) : res.success ? (
-                                                <strong style={{ color: 'var(--success)' }}>{res.nroCOT}</strong>
-                                            ) : (
-                                                <span style={{ color: 'var(--error)' }}>{res.error}</span>
-                                            )}
-                                        </td>
-                                        <td style={{ textAlign: 'right' }}>
-                                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-                                                {res.detalle && (
-                                                    <Button 
-                                                        size="xs" 
-                                                        variant="ghost" 
-                                                        title="Ver Detalle Técnico Finnegans"
-                                                        onClick={() => setViewingDetalle(res.detalle)}
-                                                    >
-                                                        <Eye size={14} />
-                                                    </Button>
-                                                )}
-                                                {res.archivo && (
-                                                    <Button 
-                                                        size="xs" 
-                                                        variant="ghost" 
-                                                        title="Descargar archivo TXT para ARBA"
-                                                        style={{ color: 'var(--success)' }}
-                                                        onClick={() => descargarTXT(res.archivo.contenido, res.archivo.nombreArchivo)}
-                                                    >
-                                                        <Download size={14} />
-                                                    </Button>
-                                                )}
-                                                {!res.success && retryingIndex === null && !processingBatch && (
-                                                    <Button 
-                                                        size="xs" 
-                                                        variant="outline" 
-                                                        onClick={() => reintentarRemito(idx)}
-                                                        title="Reintentar este remito"
-                                                    >
-                                                        <RefreshCcw size={14} />
-                                                    </Button>
-                                                )}
-                                            </div>
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
+                                            ))}
+                                    </div>
+                                )}
+                            </div>
 
-                        <div style={{ marginTop: '32px', textAlign: 'center' }}>
-                            <Button 
-                                onClick={resetFlow} 
-                                variant="secondary"
-                                disabled={processingBatch || retryingIndex !== null}
-                            >
-                                <RefreshCcw size={18} title="Volver a empezar" /> Finalizar y Volver
-                            </Button>
+                            <div>
+                                <label style={{ fontSize: '0.875rem', color: 'var(--text-muted)', fontWeight: 500, display: 'block', marginBottom: '8px' }}>
+                                    CUIT Transportista (11 dígitos) *
+                                </label>
+                                <input
+                                    type="text"
+                                    placeholder="Ej: 30643380265"
+                                    maxLength={11}
+                                    value={cotForm.cuitTransportista}
+                                    onChange={(e) => {
+                                        const cuit = e.target.value.replace(/\D/g, '').substring(0, 11);
+                                        const match = transportistas.find(item => item.cuit && item.cuit.replace(/\D/g, '') === cuit);
+                                        setCotForm(prev => ({
+                                            ...prev,
+                                            cuitTransportista: cuit,
+                                            razonSocialTransportista: match ? match.razonSocial : prev.razonSocialTransportista
+                                        }));
+                                        if (match) setTransportistaSearch(match.nombre);
+                                    }}
+                                    style={{ width: '100%' }}
+                                />
+                            </div>
                         </div>
+
+                        {/* Fila 2: Patentes */}
+                        <div className="form-grid">
+                            <Input
+                                label="Patente Camión *"
+                                placeholder="Ej: ABC123 o AA123BB"
+                                maxLength={7}
+                                value={cotForm.patente}
+                                onChange={(e) => setCotForm(prev => ({ ...prev, patente: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') }))}
+                            />
+                            <Input
+                                label="Patente Acoplado (Opcional)"
+                                placeholder="Ej: GHI789"
+                                maxLength={7}
+                                value={cotForm.patenteAcoplado}
+                                onChange={(e) => setCotForm(prev => ({ ...prev, patenteAcoplado: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') }))}
+                            />
+                        </div>
+
+                        {/* Fila 3: Fecha y Hora de Partida + Flag Simulación Humana */}
+                        <div className="form-grid">
+                            <Input
+                                type="date"
+                                label="Fecha de Partida *"
+                                value={cotForm.fechaPartida}
+                                onChange={(e) => setCotForm(prev => ({ ...prev, fechaPartida: e.target.value }))}
+                            />
+                            <Input
+                                type="text"
+                                label="Hora de Partida (HHmm) *"
+                                placeholder="Ej: 0830"
+                                maxLength={4}
+                                value={cotForm.horaPartida}
+                                onChange={(e) => {
+                                    const val = e.target.value.replace(/\D/g, '').substring(0, 4);
+                                    setCotForm(prev => ({ ...prev, horaPartida: val }));
+                                }}
+                            />
+                        </div>
+
+                        <Switch
+                            label="Comportamiento del Bot en Navegador"
+                            checked={humanSimulation}
+                            onChange={(e) => setHumanSimulation(!!e.target.checked)}
+                            activeLabel="Simulación de interacción humana activada (pausas, tipeo y autocorrección)"
+                            inactiveLabel="Modo directo sin pausas humanas"
+                        />
+                    </div>
+
+                    {/* Grilla de remitos seleccionados */}
+                    <div className="form-section" style={{ marginTop: '24px' }}>
+                        <div className="form-section-title">
+                            <FileText size={16} /> Remitos Seleccionados para Regenerar ({selectedRemitos.length})
+                        </div>
+                        <div style={{ overflowX: 'auto' }}>
+                            <table className="results-table-sm">
+                                <thead>
+                                    <tr>
+                                        <th>Nro. Remito</th>
+                                        <th>Doc. Interno</th>
+                                        <th>Cliente</th>
+                                        <th>Fecha</th>
+                                        <th style={{ textAlign: 'right' }}>Importe</th>
+                                        <th style={{ textAlign: 'right' }}>PDF</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {selectedRemitos.map((remito) => (
+                                        <tr key={remito.id}>
+                                            <td style={{ fontWeight: 700 }}>{remito.comprobante || '-'}</td>
+                                            <td style={{ color: 'var(--text-muted)' }}>{remito.docNroInt || '-'}</td>
+                                            <td>{remito.cliente}</td>
+                                            <td>{remito.fecha || '-'}</td>
+                                            <td style={{ textAlign: 'right', fontWeight: 600 }}>{formatMoney(remito.importeTotal)}</td>
+                                            <td style={{ textAlign: 'right' }}>
+                                                <Button
+                                                    type="button"
+                                                    size="sm"
+                                                    variant="ghost"
+                                                    loading={loadingPdfId === remito.id}
+                                                    onClick={() => handleAbrirPDF(remito)}
+                                                    style={{ border: '1px solid var(--border)' }}
+                                                >
+                                                    <ExternalLink size={14} /> Abrir PDF
+                                                </Button>
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '16px', marginTop: '32px' }}>
+                        <Button
+                            type="button"
+                            variant="primary"
+                            size="lg"
+                            loading={startingJob}
+                            style={{
+                                background: 'linear-gradient(135deg, #e40521 0%, #b3041a 100%)',
+                                boxShadow: '0 10px 20px rgba(228, 5, 33, 0.2)'
+                            }}
+                            onClick={handlePreConfirm}
+                        >
+                            <Send size={18} /> Confirmar y Regenerar ({selectedRemitos.length})
+                        </Button>
                     </div>
                 </Card>
             )}
 
-            {/* Modal de Alertas/Validaciones */}
+            {/* ================================================================= */}
+            {/* PASO 3: BARRA DE PROGRESO (SIN GRILLA) + BOTÓN CANCELAR + EMAIL   */}
+            {/* ================================================================= */}
+            {currentStep === 2 && jobState && (
+                <Card>
+                    <div className="dy-progress-wrapper">
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                            <strong style={{ fontSize: '1.05rem', color: 'var(--primary)' }}>
+                                {isJobRunning
+                                    ? `Procesando remito ${Math.min((jobState.currentRemitoIndex || 0) + 1, jobState.totalRemitos)} de ${jobState.totalRemitos}`
+                                    : isJobCancelled
+                                        ? 'Proceso Cancelado por el Usuario'
+                                        : jobState.status === 'error'
+                                            ? 'Proceso finalizado con error general'
+                                            : 'Proceso Finalizado'}
+                            </strong>
+                            <span className={`badge ${isJobRunning ? 'badge-info' : isJobCancelled ? 'badge-warning' : jobState.status === 'error' ? 'badge-error' : 'badge-success'}`}>
+                                {jobState.percent ?? 0}%
+                            </span>
+                        </div>
 
-            {/* Modal de Alertas/Validaciones */}
+                        <div className="dy-progress-track">
+                            <div
+                                className={`dy-progress-fill ${!isJobRunning && jobState.status === 'completed' ? 'completed' : ''}`}
+                                style={{ width: `${jobState.percent ?? 0}%` }}
+                            />
+                        </div>
+
+                        <p style={{ fontSize: '0.94rem', color: 'var(--text-muted)', margin: 0 }}>
+                            {jobState.currentStepDescription}
+                        </p>
+                    </div>
+
+                    {/* Mientras corre: ÚNICAMENTE el botón de Cancelar Proceso */}
+                    {isJobRunning && (
+                        <div style={{ display: 'flex', justifyContent: 'center', marginTop: '20px' }}>
+                            <Button
+                                type="button"
+                                variant="danger"
+                                size="lg"
+                                loading={cancellingJob}
+                                onClick={handleCancelarProceso}
+                            >
+                                <XCircle size={18} /> Cancelar Proceso
+                            </Button>
+                        </div>
+                    )}
+
+                    {/* Al finalizar o cancelar: resumen compacto (sin grilla de remitos) + estado del email */}
+                    {!isJobRunning && (
+                        <>
+                            {isJobCancelled && jobState.cancelledAtStep && (
+                                <div className="info-banner-warning" style={{ marginTop: 0, marginBottom: '20px' }}>
+                                    <XCircle size={20} style={{ flexShrink: 0, marginTop: '2px' }} />
+                                    <div>
+                                        <strong>El proceso fue cancelado</strong>
+                                        <div style={{ marginTop: '4px', color: 'var(--text)' }}>
+                                            Punto donde se detuvo: {jobState.cancelledAtStep}
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                            <div style={{
+                                display: 'grid',
+                                gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                                gap: '12px',
+                                marginBottom: '16px'
+                            }}>
+                                <div style={{ padding: '16px', borderRadius: '14px', background: 'var(--surface-hover)', textAlign: 'center', border: '1px solid var(--border)' }}>
+                                    <div style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-muted)' }}>Total Seleccionados</div>
+                                    <div style={{ fontSize: '1.6rem', fontWeight: 800, color: 'var(--primary)', marginTop: '4px' }}>{jobMetrics.total}</div>
+                                </div>
+                                <div style={{ padding: '16px', borderRadius: '14px', background: 'rgba(16, 185, 129, 0.1)', textAlign: 'center', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
+                                    <div style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--success)' }}>Exitosos</div>
+                                    <div style={{ fontSize: '1.6rem', fontWeight: 800, color: 'var(--success)', marginTop: '4px' }}>{jobMetrics.exitosos}</div>
+                                </div>
+                                <div style={{ padding: '16px', borderRadius: '14px', background: 'rgba(239, 68, 68, 0.1)', textAlign: 'center', border: '1px solid rgba(239, 68, 68, 0.3)' }}>
+                                    <div style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--error)' }}>Con Error</div>
+                                    <div style={{ fontSize: '1.6rem', fontWeight: 800, color: 'var(--error)', marginTop: '4px' }}>{jobMetrics.fallidos}</div>
+                                </div>
+                                {jobMetrics.canceladosUOmitidos > 0 && (
+                                    <div style={{ padding: '16px', borderRadius: '14px', background: 'rgba(245, 158, 11, 0.1)', textAlign: 'center', border: '1px solid rgba(245, 158, 11, 0.3)' }}>
+                                        <div style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--warning)' }}>Cancelados / Omitidos</div>
+                                        <div style={{ fontSize: '1.6rem', fontWeight: 800, color: 'var(--warning)', marginTop: '4px' }}>{jobMetrics.canceladosUOmitidos}</div>
+                                    </div>
+                                )}
+                            </div>
+
+                            {jobState.emailSummary && (
+                                jobState.emailSummary.sent ? (
+                                    <div className="info-banner-success">
+                                        <Mail size={20} style={{ flexShrink: 0, marginTop: '2px' }} />
+                                        <div>
+                                            <strong>Resumen enviado por email</strong>
+                                            <div style={{ marginTop: '4px', color: 'var(--text)' }}>
+                                                Destinatarios: {(jobState.emailSummary.recipients || []).join(', ')}
+                                            </div>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="info-banner-warning">
+                                        <Mail size={20} style={{ flexShrink: 0, marginTop: '2px' }} />
+                                        <div>
+                                            <strong>No se pudo enviar el resumen por email</strong>
+                                            <div style={{ marginTop: '4px', color: 'var(--text)' }}>
+                                                Motivo: {jobState.emailSummary.error || 'Configuración SMTP incompleta.'}
+                                            </div>
+                                        </div>
+                                    </div>
+                                )
+                            )}
+
+                            <div style={{ marginTop: '28px', textAlign: 'center', display: 'flex', justifyContent: 'center' }}>
+                                <Button onClick={resetFlow} variant="secondary">
+                                    <RefreshCcw size={18} /> Nueva Búsqueda
+                                </Button>
+                            </div>
+                        </>
+                    )}
+                </Card>
+            )}
+
+            {/* Modal de Alertas */}
             <Modal
                 isOpen={alertModal.show}
                 onClose={() => setAlertModal(prev => ({ ...prev, show: false }))}
@@ -885,92 +1267,26 @@ const RegeneracionCOT = () => {
                 showCancel={false}
             />
 
+            {/* Modal de Confirmación */}
             <Modal
                 isOpen={showConfirmModal}
                 onClose={() => setShowConfirmModal(false)}
-                title="¿Confirmar Regeneración Masiva?"
+                title="¿Confirmar Regeneración de COT?"
                 type="warning"
-                onConfirm={enviarBatchARBA}
-                confirmLabel="Sí, Generar COTs"
+                onConfirm={iniciarProcesoRegeneracion}
+                confirmLabel="Sí, Iniciar Proceso"
             >
-                Usted está por generar nuevos COTs para <strong>todos los remitos</strong> de la hoja de ruta. Esta acción presentará múltiples solicitudes ante ARBA.
-            </Modal>
-
-            <Modal
-                isOpen={!!viewingDetalle}
-                onClose={() => setViewingDetalle(null)}
-                title="Detalle del Remito (Finnegans)"
-                maxWidth="900px"
-                confirmLabel="Cerrar"
-                showCancel={false}
-            >
-                {viewingDetalle && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                            <Button 
-                                variant="ghost" 
-                                size="sm" 
-                                onClick={() => {
-                                    navigator.clipboard.writeText(JSON.stringify(viewingDetalle, null, 2));
-                                    // Opcional: podrías poner un toast aquí
-                                }}
-                                title="Copiar JSON al portapapeles"
-                            >
-                                <Copy size={16} /> Copiar JSON
-                            </Button>
-                        </div>
-
-                        {/* Cabecera */}
-                        <div className="form-section">
-                            <div className="form-section-title"><Truck size={16} /> Datos de Cabecera</div>
-                            <div style={{ 
-                                display: 'grid', 
-                                gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', 
-                                gap: '12px',
-                                fontSize: '0.85rem',
-                                background: 'var(--surface-hover)',
-                                padding: '16px',
-                                borderRadius: 'var(--radius-md)'
-                            }}>
-                                <div><strong>Remito:</strong> {viewingDetalle.CODIGO_DOC}</div>
-                                <div><strong>Fecha Emisión:</strong> {viewingDetalle.FECHA_EMISION}</div>
-                                <div><strong>CUIT Dest:</strong> {viewingDetalle.DESTINATARIO_CUIT}</div>
-                                <div><strong>Cliente:</strong> {viewingDetalle.DESTINATARIO_RAZON_SOCIAL}</div>
-                                <div><strong>Localidad:</strong> {viewingDetalle.DESTINO_DOMICILIO_LOCALIDAD}</div>
-                                <div><strong>Importe:</strong> ${viewingDetalle.IMPORTE || viewingDetalle.importeTotal}</div>
-                                <div><strong>Patente:</strong> {viewingDetalle.patente}</div>
-                                <div><strong>Transportista:</strong> {viewingDetalle.razonSocialTransportista}</div>
-                            </div>
-                        </div>
-
-                        {/* Productos */}
-                        <div className="form-section">
-                            <div className="form-section-title"><Package size={16} /> Productos ({viewingDetalle.productos?.length})</div>
-                            <div className="results-table-container-sm" style={{ maxHeight: '250px', overflowY: 'auto' }}>
-                                <table className="results-table-sm">
-                                    <thead>
-                                        <tr>
-                                            <th>Código</th>
-                                            <th>Descripción</th>
-                                            <th style={{ textAlign: 'right' }}>Cantidad</th>
-                                            <th>Unidad</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {(viewingDetalle.productos || []).map((p, i) => (
-                                            <tr key={i}>
-                                                <td>{p.codigoArba || p.codigoPropio}</td>
-                                                <td style={{ fontSize: '0.75rem' }}>{p.descripcion}</td>
-                                                <td style={{ textAlign: 'right' }}>{p.cantidad}</td>
-                                                <td>{p.unidadDescripcion || 'Un.'}</td>
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
-                        </div>
+                <div style={{ lineHeight: 1.6 }}>
+                    <p style={{ marginBottom: '12px' }}>
+                        Se iniciará el proceso cíclico para regenerar <strong>{selectedRemitos.length} remito(s)</strong> del viaje <strong>{viajeData?.hojaRuta?.DOCNROINTERNO}</strong>.
+                    </p>
+                    <div style={{ fontSize: '0.88rem', background: 'var(--surface-hover)', padding: '12px', borderRadius: '10px' }}>
+                        <div><strong>Transportista:</strong> {cotForm.razonSocialTransportista} ({cotForm.cuitTransportista})</div>
+                        <div><strong>Patente:</strong> {cotForm.patente}{cotForm.patenteAcoplado ? ` / Acoplado: ${cotForm.patenteAcoplado}` : ''}</div>
+                        <div><strong>Salida:</strong> {cotForm.fechaPartida} {cotForm.horaPartida} hs</div>
+                        <div><strong>Simulación humana:</strong> {humanSimulation ? 'Activada' : 'Desactivada'}</div>
                     </div>
-                )}
+                </div>
             </Modal>
         </div>
     );
