@@ -17,6 +17,24 @@ const { connectLambda } = require('@netlify/blobs');
 const { ejecutarJobRegeneracion, getInternalWorkerSecret } = require('./controllers/cotController');
 
 /**
+ * Sincroniza variables del runtime Netlify Functions v2 hacia process.env si faltan.
+ */
+function _syncNetlifyEnv() {
+    try {
+        if (typeof globalThis.Netlify?.env?.toObject === 'function') {
+            const envObj = globalThis.Netlify.env.toObject();
+            for (const [k, v] of Object.entries(envObj)) {
+                if (v !== undefined && process.env[k] === undefined) {
+                    process.env[k] = String(v);
+                }
+            }
+        }
+    } catch (_) {
+        // Ignorar fuera de runtime Netlify v2
+    }
+}
+
+/**
  * Compara dos cadenas en tiempo constante para validar el secreto interno del worker.
  */
 function _isValidSecret(provided, expected) {
@@ -40,7 +58,68 @@ function _getHeaderIgnoreCase(headers = {}, targetName) {
     return '';
 }
 
-module.exports.handler = async (event, context) => {
+/**
+ * Ejecuta el background worker autenticado y retorna { statusCode, payload }.
+ */
+async function _processWorkerInvocation({ method, providedSecret, parsePayload }) {
+    if (String(method || 'POST').toUpperCase() !== 'POST') {
+        return { statusCode: 405, payload: { error: 'Method Not Allowed' } };
+    }
+
+    const expectedSecret = getInternalWorkerSecret();
+    if (!_isValidSecret(providedSecret, expectedSecret)) {
+        return { statusCode: 401, payload: { error: 'Unauthorized' } };
+    }
+
+    let payload;
+    try {
+        payload = await parsePayload();
+    } catch (_) {
+        return { statusCode: 400, payload: { error: 'Payload JSON inválido.' } };
+    }
+
+    const { jobId, usuarioEjecutor, hojaRuta, transporte, remitos, humanSimulation } = payload || {};
+    if (!jobId || !Array.isArray(remitos) || remitos.length === 0) {
+        return { statusCode: 400, payload: { error: 'Parámetros jobId y remitos son obligatorios.' } };
+    }
+
+    try {
+        await ejecutarJobRegeneracion(jobId, usuarioEjecutor, {
+            hojaRuta,
+            transporte,
+            remitos,
+            humanSimulation
+        });
+
+        return { statusCode: 200, payload: { ok: true, jobId } };
+    } catch (err) {
+        console.error(`[Netlify COT Worker] Error fatal ejecutando job ${jobId}:`, err);
+        return { statusCode: 500, payload: { error: err.message || 'Error interno en worker COT.' } };
+    }
+}
+
+/**
+ * Handler Web Standard Request/Response para Netlify Functions v2 (Background Function).
+ */
+async function handleWebRequest(req, context = {}) {
+    _syncNetlifyEnv();
+
+    const result = await _processWorkerInvocation({
+        method: req.method,
+        providedSecret: req.headers.get('x-internal-worker-secret') || '',
+        parsePayload: () => req.json()
+    });
+
+    return new Response(JSON.stringify(result.payload), {
+        status: result.statusCode,
+        headers: { 'Content-Type': 'application/json' }
+    });
+}
+
+/**
+ * Handler heredado compatible con invocaciones Lambda v1 internas.
+ */
+async function handler(event, context) {
     if (context && typeof context.callbackWaitsForEmptyEventLoop === 'boolean') {
         context.callbackWaitsForEmptyEventLoop = false;
     }
@@ -52,66 +131,27 @@ module.exports.handler = async (event, context) => {
     }
 
     const method = String(event?.httpMethod || event?.requestContext?.http?.method || 'POST').toUpperCase();
-    if (method !== 'POST') {
-        return {
-            statusCode: 405,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ error: 'Method Not Allowed' })
-        };
-    }
-
-    const expectedSecret = getInternalWorkerSecret();
     const providedSecret = _getHeaderIgnoreCase(event?.headers, 'x-internal-worker-secret');
-    if (!_isValidSecret(providedSecret, expectedSecret)) {
-        return {
-            statusCode: 401,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ error: 'Unauthorized' })
-        };
-    }
 
-    let payload;
-    try {
-        const rawBody = event?.isBase64Encoded
-            ? Buffer.from(event.body || '', 'base64').toString('utf8')
-            : (event?.body || '{}');
-        payload = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
-    } catch (parseErr) {
-        return {
-            statusCode: 400,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ error: 'Payload JSON inválido.' })
-        };
-    }
+    const result = await _processWorkerInvocation({
+        method,
+        providedSecret,
+        parsePayload: () => {
+            const rawBody = event?.isBase64Encoded
+                ? Buffer.from(event.body || '', 'base64').toString('utf8')
+                : (event?.body || '{}');
+            return typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
+        }
+    });
 
-    const { jobId, usuarioEjecutor, hojaRuta, transporte, remitos, humanSimulation } = payload || {};
-    if (!jobId || !Array.isArray(remitos) || remitos.length === 0) {
-        return {
-            statusCode: 400,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ error: 'Parámetros jobId y remitos son obligatorios.' })
-        };
-    }
+    return {
+        statusCode: result.statusCode,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(result.payload)
+    };
+}
 
-    try {
-        await ejecutarJobRegeneracion(jobId, usuarioEjecutor, {
-            hojaRuta,
-            transporte,
-            remitos,
-            humanSimulation
-        });
-
-        return {
-            statusCode: 200,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ok: true, jobId })
-        };
-    } catch (err) {
-        console.error(`[Netlify COT Worker] Error fatal ejecutando job ${jobId}:`, err);
-        return {
-            statusCode: 500,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ error: err.message || 'Error interno en worker COT.' })
-        };
-    }
+module.exports = {
+    handleWebRequest,
+    handler
 };
