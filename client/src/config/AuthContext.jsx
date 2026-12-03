@@ -95,9 +95,13 @@ export const AuthProvider = ({ children }) => {
             } catch (error) {
                 if (!cancelled) {
                     const serverMessage = error.response?.data?.error;
+                    const statusCode = error.response?.status;
+                    const fallbackMessage = statusCode
+                        ? `Error de conexión al validar credenciales corporativas (HTTP ${statusCode}).`
+                        : 'Error de conexión al validar credenciales corporativas.';
                     setIsAuthenticated(false);
                     setUser(null);
-                    setAuthError(serverMessage || 'Error de conexión al validar credenciales corporativas.');
+                    setAuthError(serverMessage || fallbackMessage);
                 }
             } finally {
                 if (!cancelled) {

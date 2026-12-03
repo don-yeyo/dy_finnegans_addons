@@ -1,7 +1,7 @@
 [build]
   command = "npm run install-all && npm run build --prefix client"
   publish = "client/dist"
-  functions = "netlify/functions"
+  functions = "server/functions"
 
 [functions]
   node_bundler = "esbuild"

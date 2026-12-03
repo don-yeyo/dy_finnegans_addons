@@ -1,7 +1,6 @@
 const crypto = require('crypto');
 const axios = require('axios');
 const ArbaService = require('../services/arbaService');
-const ArbaPlaywrightService = require('../services/arbaPlaywrightService');
 const FinnegansService = require('../services/finnegansService');
 const MailerService = require('../services/mailerService');
 const jobStore = require('../services/jobStoreService');
@@ -171,6 +170,7 @@ async function ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, trans
     };
 
     const total = remitos.length;
+    const ArbaPlaywrightService = require('../services/arbaPlaywrightService');
     const arbaPlaywright = new ArbaPlaywrightService();
     const logger = _createMemoryLogger();
     let arbaSession = null;

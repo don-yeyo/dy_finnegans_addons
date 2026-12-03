@@ -83,7 +83,7 @@ const AuthGate = ({ children }) => {
                 </h1>
 
                 <p style={{ color: 'var(--text-muted)', maxWidth: '420px', margin: '16px 0 32px 0', fontSize: '1.05rem' }}>
-                    Bienvenido. Inicie sesión con su cuenta Microsoft 365 corporativa (<strong>@donyeyo.com.ar</strong>) para continuar.
+                    Inicie sesión con su cuenta corporativa.
                 </p>
 
                 <div className="login-options">
@@ -118,7 +118,7 @@ const AuthGate = ({ children }) => {
                                 alt="Microsoft"
                                 style={{ height: '26px', width: '26px', objectFit: 'contain' }}
                             />
-                            Inicia sesión con Microsoft 365
+                            Inicia sesión con Microsoft
                         </Button>
                     )}
                 </div>
