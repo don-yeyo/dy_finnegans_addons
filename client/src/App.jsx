@@ -21,8 +21,8 @@ const COTProtectedRoute = () => {
     if (!user?.permissions?.canOperateCOT) {
         return (
             <div className="card-anim" style={{ maxWidth: '640px', margin: '48px auto' }}>
-                <Card style={{ textAlign: 'center', padding: '40px 28px' }}>
-                    <ShieldAlert size={48} style={{ color: 'var(--dy-red)', marginBottom: '16px' }} />
+                <Card style={{ textAlign: 'center', padding: '36px 24px' }}>
+                    <ShieldAlert size={48} style={{ color: 'var(--accent-text)', marginBottom: '16px' }} />
                     <h2 style={{ marginBottom: '12px' }}>Acceso Restringido</h2>
                     <p style={{ color: 'var(--text-muted)', lineHeight: 1.6 }}>
                         Su cuenta corporativa (<strong>{user?.email}</strong>) no cuenta con permisos habilitados para operar el módulo de <strong>Regeneración de COT</strong>.
@@ -79,7 +79,7 @@ const AuthGate = ({ children }) => {
                 <img src={logo} alt="Don Yeyo" style={{ height: '140px', marginBottom: '16px', objectFit: 'contain' }} />
 
                 <h1 style={{ fontWeight: '800', color: 'var(--header-text)', margin: 0 }}>
-                    Finnegans Addons
+                    Don Yeyo Tools
                 </h1>
 
                 <p style={{ color: 'var(--text-muted)', maxWidth: '420px', margin: '16px 0 32px 0', fontSize: '1.05rem' }}>
@@ -90,10 +90,10 @@ const AuthGate = ({ children }) => {
                     {authError ? (
                         <div style={{
                             padding: '16px',
-                            background: 'rgba(239, 68, 68, 0.1)',
-                            border: '1px solid var(--dy-red)',
-                            borderRadius: 'var(--radius-md)',
-                            color: 'var(--dy-red)',
+                            background: 'var(--accent-soft-bg)',
+                            border: '1px solid var(--accent-soft-border)',
+                            borderRadius: '14px',
+                            color: 'var(--accent-text)',
                             textAlign: 'center',
                             marginBottom: '16px',
                             fontSize: '0.9rem'

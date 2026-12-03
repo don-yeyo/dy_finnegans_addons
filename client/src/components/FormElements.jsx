@@ -4,13 +4,11 @@ export const Card = ({ children, className = '', style = {}, ...props }) => {
     return (
         <div
             style={{
-                padding: '24px',
                 borderRadius: 'var(--radius)',
                 backgroundColor: 'var(--surface)',
-                marginBottom: '16px',
                 ...style
             }}
-            className={`glass ${className}`}
+            className={`glass dy-card ${className}`}
             {...props}
         >
             {children}

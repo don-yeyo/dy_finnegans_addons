@@ -7,27 +7,27 @@ const Settings = () => {
     const { theme, toggleTheme } = useTheme();
 
     return (
-        <div className="card-anim" style={{ maxWidth: '800px', margin: '0 auto' }}>
-            <header style={{ marginBottom: '32px' }}>
-                <h1 style={{ fontSize: '2.4rem', fontWeight: '900', color: 'var(--primary)' }}>
-                    Configuración<span style={{ color: 'var(--dy-red)' }}>.</span>
+        <div className="card-anim" style={{ maxWidth: '800px', margin: '0 auto', width: '100%' }}>
+            <header className="page-header">
+                <h1 style={{ fontSize: '2.2rem', fontWeight: '900', color: 'var(--primary)' }}>
+                    Configuración<span style={{ color: 'var(--accent-text)' }}>.</span>
                 </h1>
-                <p style={{ color: 'var(--text-muted)', fontSize: '1.1rem' }}>Personaliza tu experiencia de usuario.</p>
+                <p style={{ color: 'var(--text-muted)', fontSize: '1rem', marginTop: '6px' }}>Personaliza tu experiencia de usuario.</p>
             </header>
 
             <Card>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 0' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '16px', padding: '6px 0' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '14px', minWidth: 0, flex: '1 1 220px' }}>
                         <div style={{
-                            width: '48px', height: '48px', borderRadius: '12px',
-                            background: theme === 'light' ? '#fff7ed' : '#1e293b',
+                            width: '44px', height: '44px', borderRadius: '12px', flexShrink: 0,
+                            background: theme === 'light' ? '#fff7ed' : '#0f172a',
                             display: 'flex', alignItems: 'center', justifyContent: 'center',
-                            color: theme === 'light' ? '#f59e0b' : '#94a3b8'
+                            color: theme === 'light' ? '#d97706' : '#fbbf24'
                         }}>
-                            {theme === 'light' ? <Sun size={24} /> : <Moon size={24} />}
+                            {theme === 'light' ? <Sun size={22} /> : <Moon size={22} />}
                         </div>
-                        <div>
-                            <h3 style={{ fontSize: '1.1rem', marginBottom: '4px' }}>Modo de Visualización</h3>
+                        <div style={{ minWidth: 0 }}>
+                            <h3 style={{ fontSize: '1.05rem', marginBottom: '4px' }}>Modo de Visualización</h3>
                             <p style={{ fontSize: '0.875rem', color: 'var(--text-muted)' }}>Cambia entre el tema claro y oscuro del sistema.</p>
                         </div>
                     </div>
@@ -40,16 +40,6 @@ const Settings = () => {
                     />
                 </div>
             </Card>
-
-            <div style={{
-                marginTop: '40px', padding: '24px', borderRadius: 'var(--radius)',
-                background: theme === 'light' ? 'rgba(13, 44, 92, 0.05)' : 'rgba(255, 255, 255, 0.05)',
-                border: '1px dashed var(--border)'
-            }}>
-                <p style={{ fontSize: '0.9rem', color: theme === 'light' ? 'var(--dy-blue)' : 'var(--text-muted)', textAlign: 'center' }}>
-                    Próximamente estaremos añadiendo más opciones de personalización.
-                </p>
-            </div>
         </div>
     );
 };

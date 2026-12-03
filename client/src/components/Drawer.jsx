@@ -43,17 +43,21 @@ const Drawer = ({ isOpen, onClose }) => {
                                 onClick={() => handleClick(item.path)}
                                 style={{
                                     width: '100%',
-                                    padding: '14px 20px',
-                                    borderRadius: '15px',
+                                    padding: '14px 18px',
+                                    borderRadius: '14px',
+                                    display: 'flex',
+                                    alignItems: 'center',
                                     justifyContent: 'flex-start',
-                                    background: isActive ? 'rgba(228, 5, 33, 0.08)' : 'transparent',
-                                    color: isActive ? 'var(--dy-red)' : 'var(--text)',
+                                    gap: '10px',
+                                    background: isActive ? 'var(--accent-soft-bg)' : 'transparent',
+                                    color: isActive ? 'var(--accent-text)' : 'var(--text)',
                                     fontWeight: isActive ? 700 : 500,
-                                    border: isActive ? '1px solid rgba(228, 5, 33, 0.25)' : 'none',
-                                    textAlign: 'left'
+                                    border: isActive ? '1px solid var(--accent-soft-border)' : '1px solid transparent',
+                                    textAlign: 'left',
+                                    cursor: 'pointer'
                                 }}
                             >
-                                <span style={{ color: 'var(--dy-red)', marginRight: '10px', verticalAlign: 'middle' }}>{item.icon}</span>
+                                <span style={{ color: 'var(--accent-text)', display: 'inline-flex', alignItems: 'center' }}>{item.icon}</span>
                                 {item.label}
                             </button>
                         );

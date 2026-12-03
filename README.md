@@ -1,6 +1,6 @@
-# Finnegans Addons — Don Yeyo S.A.
+# Don Yeyo Tools (`dy_finnegans_addons`) — Don Yeyo S.A.
 
-Sistema web interno de herramientas auxiliares para Don Yeyo S.A. que integra consultas al ERP Finnegans con servicios externos (ARBA, ARCA) y notificaciones corporativas.
+Sistema web interno (**Don Yeyo Tools** en escritorio y **Tools** en vista móvil, con diseño adaptable, sin footer y tokens de contraste en modo claro/oscuro) que integra consultas al ERP Finnegans con servicios externos (ARBA, ARCA) y notificaciones corporativas.
 
 ## Stack Tecnológico
 
@@ -14,7 +14,7 @@ Sistema web interno de herramientas auxiliares para Don Yeyo S.A. que integra co
 Cuando un camión deja de estar disponible (avería mecánica, falla en cámara de frío, etc.) y es necesario trasladar la mercadería en otro vehículo, el módulo permite:
 
 1. **Búsqueda de Viaje y Selección de Remitos (dos modalidades)**:
-   - **Por Número de Remito (por defecto)**: Solicita el número de uno de los remitos afectados (admite número corto ej. `00500066`, punto de venta `0005-00500066`, completo `R-0005-00500066` o interno `REMVTA - 181414`), recupera automáticamente la Hoja de Ruta asociada y lista todos sus remitos (preseleccionando el buscado).
+   - **Por Número de Remito (por defecto)**: Enfoca automáticamente el campo de número de remito al iniciar el paso (admite número corto ej. `00500066`, punto de venta `0005-00500066`, completo `R-0005-00500066` o interno `REMVTA - 181414`), recupera automáticamente la Hoja de Ruta asociada y lista todos sus remitos (preseleccionando el buscado).
    - **Por Viajes Vigentes (alternativa con acordeón)**: Permite alternar al listado de Hojas de Ruta vigentes de hasta los últimos 5 días, expandir cualquiera para ver sus remitos y seleccionarlos.
    - Ambas modalidades incluyen filtro instantáneo en el cliente (por número de remito, documento interno, cliente, condición de pago, CAE o importe), acción de **Marcar / Desmarcar todos** y botón para **abrir cada remito en PDF**.
 2. **Configuración de Vehículo y Transportista**:

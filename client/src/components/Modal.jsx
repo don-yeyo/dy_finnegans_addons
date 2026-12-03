@@ -25,8 +25,8 @@ const Modal = ({ isOpen, onClose, title, message, children, onConfirm, type = 'i
                 className={`modal-content ${type}`}
                 style={{
                     maxWidth: maxWidth || '500px',
-                    width: '100%',
-                    margin: '20px'
+                    width: 'calc(100% - 24px)',
+                    margin: '12px auto'
                 }}
                 onClick={e => e.stopPropagation()}
             >

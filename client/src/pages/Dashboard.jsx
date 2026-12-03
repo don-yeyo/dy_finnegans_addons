@@ -30,53 +30,38 @@ const Dashboard = () => {
     ];
 
     return (
-        <div className="card-anim">
-            <header style={{ marginBottom: '40px' }}>
-                <h1 style={{ fontSize: '2.4rem', fontWeight: '900' }}>
-                    Dashboard<span style={{ color: 'var(--dy-red)' }}>.</span>
+        <div className="card-anim page-container">
+            <header className="page-header">
+                <h1 style={{ fontSize: '2.2rem', fontWeight: '900' }}>
+                    Dashboard<span style={{ color: 'var(--accent-text)' }}>.</span>
                 </h1>
-                <p style={{ color: 'var(--text-muted)', marginTop: '8px', fontSize: '1.1rem' }}>
+                <p style={{ color: 'var(--text-muted)', marginTop: '6px', fontSize: '1rem' }}>
                     Herramientas auxiliares para la gestión operativa de Don Yeyo.
                 </p>
             </header>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(350px, 1fr))', gap: '24px' }}>
+            <div className="addons-grid">
                 {addons.map((addon, index) => (
                     <div
                         key={index}
                         className="addon-card"
                         onClick={() => addon.ready && navigate(addon.path)}
-                        style={{ opacity: addon.ready ? 1 : 0.5, cursor: addon.ready ? 'pointer' : 'default' }}
+                        style={{ opacity: addon.ready ? 1 : 0.55, cursor: addon.ready ? 'pointer' : 'default' }}
                     >
                         <div className="addon-card-icon">
                             {addon.icon}
                         </div>
-                        <div className="addon-card-content" style={{ flex: 1 }}>
+                        <div className="addon-card-content" style={{ flex: 1, minWidth: 0 }}>
                             <h3>{addon.title}</h3>
                             <p>{addon.description}</p>
                         </div>
                         {addon.ready ? (
-                            <ArrowRight size={24} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                            <ArrowRight size={22} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
                         ) : addon.locked ? (
-                            <Lock size={20} style={{ color: 'var(--dy-red)', flexShrink: 0 }} />
+                            <Lock size={20} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
                         ) : null}
                     </div>
                 ))}
-            </div>
-
-            <div style={{
-                marginTop: '60px',
-                padding: '24px',
-                borderRadius: 'var(--radius)',
-                background: 'var(--surface)',
-                border: '1px dashed var(--border)',
-                textAlign: 'center'
-            }}>
-                <p style={{ fontSize: '0.9rem', color: 'var(--text-muted)' }}>
-                    <strong>Finnegans Addons</strong> — Sistema de herramientas auxiliares para Don Yeyo S.A.
-                    <br />
-                    Consultas a Finnegans ERP e interacción con servicios externos (ARBA, ARCA).
-                </p>
             </div>
         </div>
     );

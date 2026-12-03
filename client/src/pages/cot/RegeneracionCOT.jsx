@@ -11,9 +11,9 @@ import {
 } from 'lucide-react';
 
 const STEPS = [
-    { label: 'Buscar y Seleccionar', icon: Search },
-    { label: 'Vehículo y Transportista', icon: Truck },
-    { label: 'Regeneración y Resumen', icon: RefreshCcw }
+    { label: 'Buscar Remito', icon: Search },
+    { label: 'Vehículo', icon: Truck },
+    { label: 'Regenerar', icon: RefreshCcw }
 ];
 
 const DEFAULT_DAYS = Math.min(5, Math.max(1, parseInt(import.meta.env.VITE_DEFAULT_COT_DAYS || '5', 10) || 5));
@@ -109,6 +109,7 @@ const RegeneracionCOT = () => {
     const [showTransportistas, setShowTransportistas] = useState(false);
     const transportistaRef = useRef(null);
     const transportistaReqRef = useRef(0);
+    const nroRemitoInputRef = useRef(null);
 
     // Paso 3: Proceso en segundo plano, barra de progreso y cancelación
     const [startingJob, setStartingJob] = useState(false);
@@ -149,6 +150,16 @@ const RegeneracionCOT = () => {
             mainContent.scrollTo({ top: 0, left: 0, behavior: 'smooth' });
         }
     }, [currentStep]);
+
+    // Hacer foco en el ingreso de número de remito al iniciar el Paso 1
+    useEffect(() => {
+        if (currentStep === 0 && searchMode === 'remito' && !viajeData) {
+            const timer = setTimeout(() => {
+                nroRemitoInputRef.current?.focus({ preventScroll: true });
+            }, 60);
+            return () => clearTimeout(timer);
+        }
+    }, [currentStep, searchMode, viajeData]);
 
     // Cargar viajes cuando el usuario activa la vista alternativa de acordeón o cambia el rango
     useEffect(() => {
@@ -761,12 +772,12 @@ const RegeneracionCOT = () => {
     );
 
     return (
-        <div className="card-anim">
-            <header style={{ marginBottom: '28px' }}>
-                <h1 style={{ fontSize: '2.4rem', fontWeight: '900' }}>
-                    Regeneración de COT<span style={{ color: 'var(--dy-red)' }}>.</span>
+        <div className="card-anim cot-page-container">
+            <header className="page-header">
+                <h1 style={{ fontSize: '2.2rem', fontWeight: '900' }}>
+                    Regeneración de COT<span style={{ color: 'var(--accent-text)' }}>.</span>
                 </h1>
-                <p style={{ color: 'var(--text-muted)', marginTop: '6px' }}>
+                <p className="cot-page-subtitle" style={{ color: 'var(--text-muted)', marginTop: '6px' }}>
                     Busque un remito o explore los viajes vigentes de los últimos 5 días para seleccionar los comprobantes a regenerar.
                 </p>
             </header>
@@ -780,7 +791,7 @@ const RegeneracionCOT = () => {
                         <React.Fragment key={i}>
                             <div className={`stepper-step ${isActive ? 'active' : ''} ${isCompleted ? 'completed' : ''}`}>
                                 <div className="stepper-circle">
-                                    {isCompleted ? <CheckCircle size={20} /> : i + 1}
+                                    {isCompleted ? <CheckCircle size={15} /> : i + 1}
                                 </div>
                                 <span className="stepper-label">{step.label}</span>
                             </div>
@@ -805,63 +816,69 @@ const RegeneracionCOT = () => {
             {currentStep === 0 && (
                 <Card>
                     {/* Selector de modo de búsqueda */}
-                    <div style={{
-                        display: 'flex',
-                        gap: '10px',
-                        flexWrap: 'wrap',
-                        marginBottom: '24px',
-                        paddingBottom: '18px',
-                        borderBottom: '1px solid var(--border)'
-                    }}>
+                    <div className="cot-mode-tabs">
                         <Button
                             type="button"
                             size="sm"
-                            variant={searchMode === 'remito' ? 'primary' : 'secondary'}
+                            className="cot-mode-tab"
+                            variant={searchMode === 'remito' ? 'primary' : 'ghost'}
                             onClick={() => handleSwitchMode('remito')}
-                            style={{ border: '1px solid var(--border)' }}
                         >
-                            <Search size={16} /> Buscar por Nro. de Remito
+                            <Search size={15} /> Por Nro. Remito
                         </Button>
                         <Button
                             type="button"
                             size="sm"
-                            variant={searchMode === 'viajes' ? 'primary' : 'secondary'}
+                            className="cot-mode-tab"
+                            variant={searchMode === 'viajes' ? 'primary' : 'ghost'}
                             onClick={() => handleSwitchMode('viajes')}
-                            style={{ border: '1px solid var(--border)' }}
                         >
-                            <List size={16} /> Ver Viajes Vigentes (hasta 5 días)
+                            <List size={15} /> Viajes (5 días)
                         </Button>
                     </div>
 
                     {/* MODO A (DEFAULT): BÚSQUEDA POR REMITO */}
                     {searchMode === 'remito' && (
                         <>
-                            <form onSubmit={handleBuscarViaje} style={{ marginBottom: '24px' }}>
+                            <form onSubmit={handleBuscarViaje} style={{ marginBottom: viajeData || searchingViaje ? '24px' : '4px' }}>
                                 <div className="form-section-title">
-                                    <Search size={16} /> 1. Buscar Viaje por Número de Remito
+                                    <Search size={15} /> Buscar Viaje por Número de Remito
                                 </div>
-                                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'flex-end' }}>
-                                    <div style={{ flex: '1 1 280px' }}>
-                                        <label style={{ fontSize: '0.875rem', color: 'var(--text-muted)', fontWeight: 500, display: 'block', marginBottom: '8px' }}>
+                                <div className="remito-search-row">
+                                    <div className="remito-search-field">
+                                        <label
+                                            htmlFor="cotNroRemitoInput"
+                                            style={{ fontSize: '0.875rem', color: 'var(--text-muted)', fontWeight: 500, display: 'block', marginBottom: '8px' }}
+                                        >
                                             Número de Remito *
                                         </label>
                                         <input
+                                            id="cotNroRemitoInput"
+                                            ref={nroRemitoInputRef}
                                             type="text"
-                                            placeholder="Ej: 00500066, 0005-00500066, R-0005-00500066 o REMVTA - 181414"
+                                            className="remito-search-input"
+                                            placeholder="Ej: 00500066 o R-0005-00500066"
                                             value={nroRemitoInput}
                                             onChange={(e) => setNroRemitoInput(e.target.value)}
-                                            style={{ width: '100%' }}
                                             disabled={searchingViaje}
+                                            autoFocus
+                                            enterKeyHint="search"
+                                            inputMode="text"
                                         />
                                     </div>
-                                    <Button type="submit" size="md" loading={searchingViaje} style={{ minHeight: '48px' }}>
+                                    <Button type="submit" size="md" loading={searchingViaje} style={{ minHeight: '46px' }}>
                                         <Search size={18} /> Buscar Viaje
                                     </Button>
                                 </div>
+                                {!viajeData && !searchingViaje && (
+                                    <p className="remito-search-hint">
+                                        Admite 00500066, 0005-00500066, R-0005-00500066 o REMVTA - 181414.
+                                    </p>
+                                )}
                             </form>
 
                             {searchingViaje && (
-                                <div className="loader-inline" style={{ padding: '32px' }}>
+                                <div className="loader-inline" style={{ padding: '24px' }}>
                                     Consultando Finnegans para localizar el remito y su Hoja de Ruta...
                                 </div>
                             )}
@@ -901,16 +918,6 @@ const RegeneracionCOT = () => {
                                     {renderRemitosSelectionGrid(remitosActivos, () => irAPasoVehiculo())}
                                 </>
                             )}
-
-                            {!viajeData && !searchingViaje && (
-                                <div style={{ textAlign: 'center', padding: '42px 16px', color: 'var(--text-muted)' }}>
-                                    <FileText size={44} style={{ opacity: 0.25, marginBottom: '12px' }} />
-                                    <h3 style={{ marginBottom: '6px' }}>Ingrese un número de remito para comenzar</h3>
-                                    <p style={{ fontSize: '0.92rem' }}>
-                                        También puede cambiar a <strong>&quot;Ver Viajes Vigentes (hasta 5 días)&quot;</strong> para seleccionar desde el listado de hojas de ruta.
-                                    </p>
-                                </div>
-                            )}
                         </>
                     )}
 
@@ -920,9 +927,9 @@ const RegeneracionCOT = () => {
                             <div style={{
                                 display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap',
                                 marginBottom: '16px', background: 'var(--surface-hover)',
-                                padding: '12px 18px', borderRadius: '14px', border: '1px solid var(--border)'
+                                padding: '12px 16px', borderRadius: '14px', border: '1px solid var(--border)'
                             }}>
-                                <Calendar size={18} style={{ color: 'var(--dy-red)' }} />
+                                <Calendar size={18} style={{ color: 'var(--accent-text)' }} />
                                 <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>Viajes vigentes de los últimos:</span>
                                 <select
                                     value={rangoDias}
@@ -1073,7 +1080,7 @@ const RegeneracionCOT = () => {
                                     style={{ width: '100%' }}
                                 />
                                 {loadingTransportistas && (
-                                    <span style={{ fontSize: '0.75rem', color: 'var(--dy-red)' }}>Cargando transportistas...</span>
+                                    <span style={{ fontSize: '0.75rem', color: 'var(--accent-text)' }}>Cargando transportistas...</span>
                                 )}
 
                                 {showTransportistas && transportistas.length > 0 && (
@@ -1145,7 +1152,7 @@ const RegeneracionCOT = () => {
                                     style={{ width: '100%' }}
                                 />
                                 {loadingTransportistaCuit && (
-                                    <span style={{ fontSize: '0.75rem', color: 'var(--dy-red)' }}>
+                                    <span style={{ fontSize: '0.75rem', color: 'var(--accent-text)' }}>
                                         Consultando CUIT en Finnegans...
                                     </span>
                                 )}
@@ -1262,7 +1269,7 @@ const RegeneracionCOT = () => {
                         </div>
                     </div>
 
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '16px', marginTop: '32px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: '16px', marginTop: '28px' }}>
                         <Button
                             type="button"
                             variant="primary"

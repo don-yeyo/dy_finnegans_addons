@@ -23,16 +23,19 @@ const Header = ({ onMenuClick, theme, toggleTheme }) => {
                 <button className="mode-toggle" onClick={onMenuClick}>
                     <Menu size={24} />
                 </button>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <h2 className="desktop-only" style={{ fontSize: '1.1rem', margin: 0, fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        Finnegans Addons
-                        <span style={{ fontSize: '0.65rem', fontWeight: 500, opacity: 0.6, backgroundColor: 'rgba(0,0,0,0.05)', padding: '2px 6px', borderRadius: '4px' }}>
+                <div
+                    onClick={() => navigate('/')}
+                    style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', minWidth: 0 }}
+                >
+                    <h2 className="desktop-only" style={{ fontSize: '1.1rem', margin: 0, fontWeight: 800, display: 'flex', alignItems: 'center', gap: '8px', whiteSpace: 'nowrap' }}>
+                        Don Yeyo Tools
+                        <span style={{ fontSize: '0.65rem', fontWeight: 600, color: 'var(--text-muted)', backgroundColor: 'var(--surface-hover)', border: '1px solid var(--border)', padding: '2px 7px', borderRadius: '999px' }}>
                             v{appVersion}
                         </span>
                     </h2>
-                    <h2 className="mobile-only" style={{ fontSize: '1.1rem', margin: 0, fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        F. Addons
-                        <span style={{ fontSize: '0.65rem', fontWeight: 500, opacity: 0.6, backgroundColor: 'rgba(0,0,0,0.05)', padding: '2px 6px', borderRadius: '4px' }}>
+                    <h2 className="mobile-only" style={{ fontSize: '1.05rem', margin: 0, fontWeight: 800, display: 'flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap' }}>
+                        Tools
+                        <span style={{ fontSize: '0.65rem', fontWeight: 600, color: 'var(--text-muted)', backgroundColor: 'var(--surface-hover)', border: '1px solid var(--border)', padding: '2px 6px', borderRadius: '999px' }}>
                             v{appVersion}
                         </span>
                     </h2>
