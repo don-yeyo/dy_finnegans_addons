@@ -2,6 +2,36 @@ const axios = require('axios');
 const PDFDocument = require('pdfkit');
 
 /**
+ * Mapeo oficial de códigos de provincia Finnegans -> código ARBA y nombre normalizado.
+ */
+const PROVINCIA_FINNEGANS_MAP = {
+    BSAS: { arbaCode: 'B', nombre: 'BUENOS AIRES' },
+    CAT: { arbaCode: 'K', nombre: 'CATAMARCA' },
+    CHA: { arbaCode: 'H', nombre: 'CHACO' },
+    CHU: { arbaCode: 'U', nombre: 'CHUBUT' },
+    CABA: { arbaCode: 'C', nombre: 'CAPITAL FEDERAL' },
+    CDB: { arbaCode: 'X', nombre: 'CORDOBA' },
+    CRR: { arbaCode: 'W', nombre: 'CORRIENTES' },
+    ENT: { arbaCode: 'E', nombre: 'ENTRE RIOS' },
+    FOR: { arbaCode: 'P', nombre: 'FORMOSA' },
+    JJY: { arbaCode: 'Y', nombre: 'JUJUY' },
+    LPA: { arbaCode: 'L', nombre: 'LA PAMPA' },
+    LRI: { arbaCode: 'F', nombre: 'LA RIOJA' },
+    MEN: { arbaCode: 'M', nombre: 'MENDOZA' },
+    MIS: { arbaCode: 'N', nombre: 'MISIONES' },
+    NQN: { arbaCode: 'Q', nombre: 'NEUQUEN' },
+    RNE: { arbaCode: 'R', nombre: 'RIO NEGRO' },
+    SAL: { arbaCode: 'A', nombre: 'SALTA' },
+    SJU: { arbaCode: 'J', nombre: 'SAN JUAN' },
+    SLU: { arbaCode: 'D', nombre: 'SAN LUIS' },
+    SCR: { arbaCode: 'Z', nombre: 'SANTA CRUZ' },
+    SFE: { arbaCode: 'S', nombre: 'SANTA FE' },
+    SES: { arbaCode: 'G', nombre: 'SANTIAGO DEL ESTERO' },
+    TFU: { arbaCode: 'V', nombre: 'TIERRA DEL FUEGO' },
+    TUC: { arbaCode: 'T', nombre: 'TUCUMAN' }
+};
+
+/**
  * FinnegansService — Cliente de integración con Finnegans ERP y Finnegans GO PDF.
  * Todos los endpoints y parámetros de búsqueda son configurables por variables de entorno.
  */
@@ -21,6 +51,8 @@ class FinnegansService {
         this.cotMasivoReport = process.env.FINNEGANS_COT_MASIVO_REPORT || 'USR_ViewApiCOTMasivo';
         this.detalleTxReport = process.env.FINNEGANS_DETALLE_TX_REPORT || 'DETALLEXTRANSACCION';
         this.remitoSearchDays = parseInt(process.env.FINNEGANS_REMITO_SEARCH_DAYS, 10) || 30;
+        this.productosCacheTtlMs = (parseInt(process.env.FINNEGANS_PRODUCTOS_CACHE_TTL_MIN, 10) || 120) * 60 * 1000;
+        this.productosConcurrency = Math.max(1, parseInt(process.env.FINNEGANS_PRODUCTOS_CONCURRENCY, 10) || 6);
 
         // Finnegans GO PDF API
         this.pdfAuthUrl = process.env.FG_PDF_AUTH || '';
@@ -32,6 +64,11 @@ class FinnegansService {
 
         this._accessToken = null;
         this._tokenExpiry = null;
+        this._productoArbaCache = new Map();
+        this._productoDetalleCache = new Map();
+        this._clienteCache = new Map();
+        this._localidadCache = new Map();
+        this._proveedorCache = new Map();
     }
 
     /**
@@ -710,7 +747,505 @@ class FinnegansService {
     }
 
     /**
+     * Convierte una cantidad/importe en formato fijo de USR_ViewApiCOTMasivo (2 decimales implícitos) o decimal normal
+     * a valor numérico y representación textual limpia para carga en formularios ARBA.
+     */
+    parseCotCantidad(rawVal) {
+        if (rawVal === null || rawVal === undefined || rawVal === '') {
+            return { valor: 0, texto: '0' };
+        }
+        const str = String(rawVal).trim();
+        let num;
+        if (/^\d{5,}$/.test(str)) {
+            num = Number(str) / 100;
+        } else {
+            num = parseFloat(str.replace(',', '.'));
+        }
+        if (!Number.isFinite(num)) {
+            return { valor: 0, texto: str };
+        }
+        const texto = Number.isInteger(num) ? String(num) : num.toFixed(2);
+        return { valor: num, texto };
+    }
+
+    /**
+     * Consulta la ficha individual de un producto en Finnegans ERP (/api/producto/{codigo}) con caché en memoria.
+     */
+    async getProductoByCodigo(codigo) {
+        const cleanCode = String(codigo || '').trim();
+        if (!cleanCode) return null;
+
+        if (this._productoDetalleCache.has(cleanCode)) {
+            const cached = this._productoDetalleCache.get(cleanCode);
+            if (Date.now() - cached.cachedAt < this.productosCacheTtlMs) {
+                return cached.data;
+            }
+            this._productoDetalleCache.delete(cleanCode);
+        }
+
+        const data = await this.query(`producto/${encodeURIComponent(cleanCode)}`);
+        if (data) {
+            this._productoDetalleCache.set(cleanCode, {
+                data,
+                cachedAt: Date.now()
+            });
+        }
+        return data;
+    }
+
+    /**
+     * Enriquece los ítems de un remito con `familiaCodigo` (ProductoFamiliaCodigo) desde GET /api/producto/{codigo},
+     * ejecutando consultas en lotes concurrentes y aprovechando caché en memoria.
+     */
+    async enriquecerFamiliasProductos(items = [], onLog = null) {
+        const lista = Array.isArray(items) ? items : [];
+        if (lista.length === 0) return [];
+
+        const codigosFaltantes = Array.from(new Set(
+            lista
+                .filter(it => it && !String(it.familiaCodigo || '').trim())
+                .map(it => String(it.codigoPropio || '').trim())
+                .filter(Boolean)
+        ));
+
+        const familiaPorCodigo = new Map();
+        const concurrency = Math.max(1, this.productosConcurrency || 6);
+
+        for (let i = 0; i < codigosFaltantes.length; i += concurrency) {
+            const batch = codigosFaltantes.slice(i, i + concurrency);
+            await Promise.all(batch.map(async (codigo) => {
+                try {
+                    const prod = await this.getProductoByCodigo(codigo);
+                    const familia = String(prod?.ProductoFamiliaCodigo || '').trim().toUpperCase();
+                    familiaPorCodigo.set(codigo, familia);
+                } catch (err) {
+                    const msg = `No se pudo obtener ProductoFamiliaCodigo para producto "${codigo}": ${err.message}`;
+                    console.warn(`[Finnegans] ${msg}`);
+                    if (typeof onLog === 'function') {
+                        onLog('warn', `[Finnegans] ${msg}`);
+                    }
+                    familiaPorCodigo.set(codigo, '');
+                }
+            }));
+        }
+
+        const distribucion = {};
+        const enriched = lista.map((item) => {
+            if (!item) return item;
+            const existente = String(item.familiaCodigo || '').trim().toUpperCase();
+            const cleanCode = String(item.codigoPropio || '').trim();
+            const familiaCodigo = existente || (cleanCode ? (familiaPorCodigo.get(cleanCode) || '') : '');
+            const keyDist = familiaCodigo || '(SIN_FAMILIA)';
+            distribucion[keyDist] = (distribucion[keyDist] || 0) + 1;
+            return {
+                ...item,
+                familiaCodigo
+            };
+        });
+
+        const distMsg = `[Finnegans] Familias resueltas para ${enriched.length} ítems (${codigosFaltantes.length} códigos únicos): ${JSON.stringify(distribucion)}`;
+        console.log(distMsg);
+        if (typeof onLog === 'function') {
+            onLog('info', distMsg);
+        }
+
+        return enriched;
+    }
+
+    /**
+     * Resuelve el código ARBA de 6 dígitos de un producto priorizando el valor ya provisto por USR_ViewApiCOTMasivo,
+     * utilizando caché en memoria con TTL configurable y fallback a GET /api/producto/{codigo} (priorizando CodigoMercosur).
+     */
+    async resolverCodigoArbaProducto(codigoPropio, codigoDesdeVista = null) {
+        const cleanPropio = String(codigoPropio || '').trim();
+        const vistaDigits = String(codigoDesdeVista || '').replace(/\D/g, '').trim();
+
+        if (vistaDigits.length >= 6) {
+            const codigoArba = vistaDigits.substring(0, 6);
+            if (cleanPropio) {
+                const existing = this._productoArbaCache.get(cleanPropio);
+                this._productoArbaCache.set(cleanPropio, {
+                    codigoArba,
+                    fuente: 'USR_ViewApiCOTMasivo',
+                    nombreProducto: existing?.nombreProducto || null,
+                    cachedAt: Date.now()
+                });
+            }
+            return { codigoArba, fuente: 'USR_ViewApiCOTMasivo', nombreProducto: null };
+        }
+
+        if (cleanPropio && this._productoArbaCache.has(cleanPropio)) {
+            const cached = this._productoArbaCache.get(cleanPropio);
+            if (Date.now() - cached.cachedAt < this.productosCacheTtlMs) {
+                return {
+                    codigoArba: cached.codigoArba,
+                    fuente: cached.fuente,
+                    nombreProducto: cached.nombreProducto || null
+                };
+            }
+            this._productoArbaCache.delete(cleanPropio);
+        }
+
+        if (cleanPropio) {
+            try {
+                const prod = await this.getProductoByCodigo(cleanPropio);
+                if (prod) {
+                    const nombreProducto = prod.Nombre ? String(prod.Nombre).trim() : null;
+                    const candidatos = [
+                        prod.CodigoMercosur,
+                        prod.USR_CODIGO_ARBA,
+                        prod.USR_CodigoArba,
+                        prod.PosicionArancelariaCodigo
+                    ];
+                    for (const cand of candidatos) {
+                        const digits = String(cand || '').replace(/\D/g, '');
+                        if (digits.length >= 6) {
+                            const codigoArba = digits.substring(0, 6);
+                            this._productoArbaCache.set(cleanPropio, {
+                                codigoArba,
+                                fuente: 'api_producto_fallback',
+                                nombreProducto,
+                                cachedAt: Date.now()
+                            });
+                            return { codigoArba, fuente: 'api_producto_fallback', nombreProducto };
+                        }
+                    }
+                    if (nombreProducto) {
+                        this._productoArbaCache.set(cleanPropio, {
+                            codigoArba: null,
+                            fuente: 'no_encontrado',
+                            nombreProducto,
+                            cachedAt: Date.now()
+                        });
+                        return { codigoArba: null, fuente: 'no_encontrado', nombreProducto };
+                    }
+                }
+            } catch (err) {
+                console.warn(`[Finnegans] Fallback GET /producto/${cleanPropio} sin resultado:`, err.message);
+            }
+        }
+
+        return { codigoArba: null, fuente: 'no_encontrado', nombreProducto: null };
+    }
+
+    /**
+     * Normaliza los ítems de USR_ViewApiCOTMasivo resolviendo el código ARBA y parseando cantidades
+     * para la iteración de productos en la web de ARBA, conservando los campos raw para el TXT.
+     */
+    async prepararItemsArbaDesdeDetalle(filasReporte = []) {
+        const filas = Array.isArray(filasReporte) ? filasReporte : (filasReporte ? [filasReporte] : []);
+        const items = [];
+
+        for (let idx = 0; idx < filas.length; idx++) {
+            const fila = filas[idx];
+            if (!fila) continue;
+
+            const codigoPropio = String(fila.PROPIO_CODIGO_PRODUCTO || '').trim();
+            const { codigoArba, fuente, nombreProducto } = await this.resolverCodigoArbaProducto(
+                codigoPropio,
+                fila.CODIGO_UNICO_PRODUCTO
+            );
+
+            let descripcion = String(fila.PROPIO_DESCRIPCION_PRODUCTO || '').trim();
+            if (!descripcion && nombreProducto) {
+                descripcion = nombreProducto;
+            } else if (!descripcion && codigoPropio) {
+                try {
+                    const prod = await this.getProductoByCodigo(codigoPropio);
+                    if (prod?.Nombre) descripcion = String(prod.Nombre).trim();
+                } catch (_) {
+                    // Sin descripción adicional
+                }
+            }
+
+            const cantParsed = this.parseCotCantidad(fila.CANTIDAD);
+            const cantAdjParsed = this.parseCotCantidad(fila.CANTIDAD_AJUSTADA || fila.CANTIDAD);
+
+            items.push({
+                index: idx + 1,
+                codigoArba: codigoArba || String(fila.CODIGO_UNICO_PRODUCTO || '').trim(),
+                codigoArbaFuente: fuente,
+                unidadMedida: String(fila.RENTAS_CODIGO_UNIDAD_MEDIDA || '').trim(),
+                cantidad: fila.CANTIDAD,
+                cantidadNumerica: cantParsed.valor,
+                cantidadTexto: cantParsed.texto,
+                codigoPropio,
+                descripcion,
+                unidadDescripcion: String(fila.PROPIO_DESCRIPCION_UNIDAD_MEDIDA || '').trim(),
+                cantidadAjustada: fila.CANTIDAD_AJUSTADA,
+                cantidadAjustadaNumerica: cantAdjParsed.valor,
+                cantidadAjustadaTexto: cantAdjParsed.texto
+            });
+        }
+
+        return items;
+    }
+
+    /**
+     * Normaliza un código o nombre de provincia de Finnegans o ARBA a { finnegansCode, arbaCode, nombre }.
+     */
+    normalizarProvinciaDestino(codigoOArba) {
+        const raw = String(codigoOArba || '').trim().toUpperCase();
+        if (!raw) {
+            return { finnegansCode: '', arbaCode: '', nombre: '' };
+        }
+
+        if (PROVINCIA_FINNEGANS_MAP[raw]) {
+            return { finnegansCode: raw, ...PROVINCIA_FINNEGANS_MAP[raw] };
+        }
+
+        for (const [finCode, info] of Object.entries(PROVINCIA_FINNEGANS_MAP)) {
+            if (info.arbaCode === raw || info.nombre === raw) {
+                return { finnegansCode: finCode, ...info };
+            }
+        }
+
+        const sinTildes = raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        for (const [finCode, info] of Object.entries(PROVINCIA_FINNEGANS_MAP)) {
+            if (info.nombre === sinTildes || info.nombre.includes(sinTildes) || sinTildes.includes(info.nombre)) {
+                return { finnegansCode: finCode, ...info };
+            }
+        }
+
+        return { finnegansCode: raw, arbaCode: raw.length === 1 ? raw : '', nombre: raw };
+    }
+
+    /**
+     * Separa calle y altura evitando que la altura quede concatenada en el input de calle de ARBA.
+     */
+    separarCalleYNumero(calleRaw, numeroRaw) {
+        let calle = String(calleRaw || '').replace(/\s+/g, ' ').trim();
+        let numero = String(numeroRaw || '').replace(/\s+/g, ' ').trim();
+
+        if (!numero && calle) {
+            const match = calle.match(/^(.*?)\s+(\d+[A-Za-z]?)$/);
+            if (match && match[1]) {
+                calle = match[1].trim();
+                numero = match[2].trim();
+            }
+        } else if (numero && calle) {
+            const escaped = numero.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const trailingRe = new RegExp(`(?:\\s+|,\\s*)(?:N[°º]?\\s*)?${escaped}$`, 'i');
+            calle = calle.replace(trailingRe, '').trim();
+        }
+
+        const numeroLimpio = (numero || '').replace(/[^\dA-Za-z]/g, '') || '0';
+        return { calle, numero: numeroLimpio };
+    }
+
+    /**
+     * Consulta la ficha del cliente en Finnegans ERP (/api/cliente/{codigo}) utilizando caché en memoria.
+     */
+    async getClienteByCodigo(codigo) {
+        const cleanCode = String(codigo || '').trim();
+        if (!cleanCode) return null;
+
+        if (this._clienteCache.has(cleanCode)) {
+            const cached = this._clienteCache.get(cleanCode);
+            if (Date.now() - cached.cachedAt < this.productosCacheTtlMs) {
+                return cached.data;
+            }
+            this._clienteCache.delete(cleanCode);
+        }
+
+        const data = await this.query(`cliente/${encodeURIComponent(cleanCode)}`);
+        if (data) {
+            this._clienteCache.set(cleanCode, { data, cachedAt: Date.now() });
+        }
+        return data;
+    }
+
+    /**
+     * Consulta una localidad en Finnegans ERP (/api/localidad/{codigo}) utilizando caché en memoria.
+     */
+    async getLocalidadByCodigo(codigo) {
+        const cleanCode = String(codigo || '').trim();
+        if (!cleanCode) return null;
+
+        if (this._localidadCache.has(cleanCode)) {
+            const cached = this._localidadCache.get(cleanCode);
+            if (Date.now() - cached.cachedAt < this.productosCacheTtlMs) {
+                return cached.data;
+            }
+            this._localidadCache.delete(cleanCode);
+        }
+
+        const data = await this.query(`localidad/${encodeURIComponent(cleanCode)}`);
+        if (data) {
+            this._localidadCache.set(cleanCode, { data, cachedAt: Date.now() });
+        }
+        return data;
+    }
+
+    /**
+     * Resuelve los datos de destinatario y su domicilio de entrega (priorizando Direcciones con Tipo === 2 en /api/cliente/{codigo}
+     * y completando con la cabecera de USR_ViewApiCOTMasivo).
+     */
+    async resolverDestinatarioEntrega(remito = {}, cabecera = {}) {
+        const docNroInt = String(remito.docNroInt || cabecera.DOCNROINT || '').trim();
+        let clienteCodigo = '';
+        let clienteData = null;
+        let dirEntrega = null;
+        let localidadEntregaNombre = '';
+
+        if (docNroInt) {
+            try {
+                const despacho = await this.query(`despachoVenta/${encodeURIComponent(docNroInt)}`);
+                clienteCodigo = String(despacho?.Cliente || '').trim();
+            } catch (err) {
+                console.warn(`[Finnegans] No se pudo consultar despachoVenta/${docNroInt}:`, err.message);
+            }
+        }
+
+        if (clienteCodigo) {
+            try {
+                clienteData = await this.getClienteByCodigo(clienteCodigo);
+                const dirs = Array.isArray(clienteData?.Direcciones) ? clienteData.Direcciones : [];
+                dirEntrega =
+                    dirs.find(d => Number(d.Tipo) === 2) ||
+                    dirs.find(d => d.Principal === true) ||
+                    dirs[0] ||
+                    null;
+
+                if (dirEntrega?.LocalidadCodigo) {
+                    try {
+                        const loc = await this.getLocalidadByCodigo(dirEntrega.LocalidadCodigo);
+                        if (loc?.Nombre) {
+                            localidadEntregaNombre = String(loc.Nombre).trim();
+                        }
+                    } catch (locErr) {
+                        console.warn(`[Finnegans] No se pudo resolver localidad ${dirEntrega.LocalidadCodigo}:`, locErr.message);
+                    }
+                }
+            } catch (cliErr) {
+                console.warn(`[Finnegans] No se pudo consultar cliente/${clienteCodigo}:`, cliErr.message);
+            }
+        }
+
+        const cuit = String(
+            cabecera.DESTINATARIO_CUIT ||
+            clienteData?.IdentificacionTributariaNumero ||
+            ''
+        ).replace(/\D/g, '').trim();
+
+        const razonSocial = String(
+            cabecera.DESTINATARIO_RAZON_SOCIAL ||
+            clienteData?.RazonSocial ||
+            clienteData?.Nombre ||
+            remito.cliente ||
+            ''
+        ).trim();
+
+        const rawProvincia = dirEntrega?.ProvinciaCodigo || cabecera.DESTINO_DOMICILIO_PROVINCIA || '';
+        const provNorm = this.normalizarProvinciaDestino(rawProvincia);
+
+        const localidadNombre = String(
+            localidadEntregaNombre ||
+            cabecera.DESTINO_DOMICILIO_LOCALIDAD ||
+            ''
+        ).trim();
+
+        const codigoPostal = String(
+            dirEntrega?.CodigoPostal ||
+            cabecera.DESTINO_DOMICILIO_CODIGOP ||
+            cabecera.DESTINO_DOMICILIO_CODIGOPOSTAL ||
+            ''
+        ).trim();
+
+        const calleSrc = dirEntrega?.Calle || cabecera.DESTINO_DOMICILIO_CALLE || '';
+        const numeroSrc = dirEntrega?.Numero || cabecera.DESTINO_DOMICILIO_NUMERO || '';
+        const { calle, numero } = this.separarCalleYNumero(calleSrc, numeroSrc);
+
+        const destinatario = {
+            cuit,
+            razonSocial,
+            clienteCodigo,
+            provinciaCodigoFinnegans: provNorm.finnegansCode,
+            provinciaArbaCode: provNorm.arbaCode || String(cabecera.DESTINO_DOMICILIO_PROVINCIA || '').trim(),
+            provinciaNombre: provNorm.nombre,
+            localidadNombre,
+            codigoPostal,
+            calle,
+            numero,
+            fuente: dirEntrega ? `cliente:${clienteCodigo}(Tipo:${dirEntrega.Tipo})` : 'USR_ViewApiCOTMasivo'
+        };
+
+        console.log('[Finnegans] Destinatario entrega resuelto:', JSON.stringify(destinatario));
+        return destinatario;
+    }
+
+    /**
+     * Consulta la ficha individual de un proveedor/transportista en Finnegans (/api/proveedor/{codigo}) con caché en memoria.
+     */
+    async getProveedorByCodigo(codigo) {
+        const cleanCode = String(codigo || '').trim();
+        if (!cleanCode) return null;
+
+        if (this._proveedorCache.has(cleanCode)) {
+            const cached = this._proveedorCache.get(cleanCode);
+            if (Date.now() - cached.cachedAt < this.productosCacheTtlMs) {
+                return cached.data;
+            }
+            this._proveedorCache.delete(cleanCode);
+        }
+
+        const data = await this.query(`proveedor/${encodeURIComponent(cleanCode)}`);
+        if (data) {
+            this._proveedorCache.set(cleanCode, {
+                data,
+                cachedAt: Date.now()
+            });
+        }
+        return data;
+    }
+
+    /**
+     * Resuelve los datos fiscales de un transportista (incluyendo CUIT real desde IdentificacionTributariaNumero sin guiones).
+     */
+    async getDetalleTransportista(codigo) {
+        const cleanCode = String(codigo || '').trim();
+        if (!cleanCode) {
+            return null;
+        }
+
+        if (cleanCode.toUpperCase() === 'PROPIO') {
+            return {
+                codigo: 'PROPIO',
+                nombre: 'TRANSPORTE PROPIO',
+                razonSocial: 'TRANSPORTE PROPIO',
+                cuit: String(this.cuitEmpresa || '').replace(/\D/g, '').trim(),
+                identificacionTributariaNumero: '',
+                email: '',
+                esTransportista: true
+            };
+        }
+
+        const data = await this.getProveedorByCodigo(cleanCode);
+        if (!data) {
+            return null;
+        }
+
+        const cuitRaw = String(data.IdentificacionTributariaNumero || '').trim();
+        const cuitDigits = cuitRaw.replace(/\D/g, '').trim();
+        const iibbDigits = String(data.NroInscripcionIIBB || '').replace(/\D/g, '').trim();
+        const codeDigits = cleanCode.replace(/\D/g, '').trim();
+
+        const cuit = cuitDigits || (iibbDigits.length === 11 ? iibbDigits : (codeDigits.length === 11 ? codeDigits : ''));
+
+        return {
+            codigo: String(data.Codigo || cleanCode).trim(),
+            nombre: String(data.Nombre || '').trim(),
+            razonSocial: String(data.RazonSocial || data.Nombre || '').trim(),
+            cuit,
+            identificacionTributariaNumero: cuitRaw,
+            email: String(data.Email || '').trim(),
+            esTransportista: Boolean(data.EsTransportista)
+        };
+    }
+
+    /**
      * Obtiene la lista de transportistas habilitados desde proveedores activos en Finnegans.
+     * Solo pre-asigna CUIT cuando el código del maestro ya corresponde a 11 dígitos; de lo contrario se resuelve vía /api/proveedor/{codigo}.
      */
     async getTransportistas() {
         try {
@@ -719,13 +1254,16 @@ class FinnegansService {
 
             const transportistas = proveedores
                 .filter(p => p.activo === true)
-                .map(p => ({
-                    codigo: p.codigo,
-                    nombre: p.nombre,
-                    razonSocial: p.nombre,
-                    email: '',
-                    cuit: String(p.codigo || '').replace(/-/g, '').trim()
-                }))
+                .map(p => {
+                    const digits = String(p.codigo || '').replace(/\D/g, '').trim();
+                    return {
+                        codigo: p.codigo,
+                        nombre: p.nombre,
+                        razonSocial: p.nombre,
+                        email: '',
+                        cuit: digits.length === 11 ? digits : ''
+                    };
+                })
                 .sort((a, b) => a.nombre.localeCompare(b.nombre));
 
             transportistas.unshift({
@@ -733,7 +1271,7 @@ class FinnegansService {
                 nombre: 'TRANSPORTE PROPIO',
                 razonSocial: 'TRANSPORTE PROPIO',
                 email: '',
-                cuit: (process.env.ARBA_CUIT_EMPRESA || '').replace(/-/g, '').trim()
+                cuit: String(this.cuitEmpresa || '').replace(/\D/g, '').trim()
             });
 
             return transportistas;

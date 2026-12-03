@@ -156,6 +156,28 @@ const getTransportistas = async (req, res) => {
     }
 };
 
+/**
+ * Obtener detalle y CUIT real de un transportista/proveedor desde /api/proveedor/{codigo}.
+ * GET /api/finnegans/transportistas/:codigo
+ */
+const getDetalleTransportista = async (req, res) => {
+    const { codigo } = req.params;
+    try {
+        if (!codigo || !String(codigo).trim()) {
+            return res.status(400).json({ error: 'Código de transportista requerido.' });
+        }
+        const detalle = await finnegans.getDetalleTransportista(codigo);
+        if (!detalle) {
+            return res.status(404).json({ error: `No se encontró el transportista "${codigo}" en Finnegans.` });
+        }
+        res.json(detalle);
+    } catch (error) {
+        const status = error.response?.status || error.statusCode || 500;
+        console.error(`[Finnegans] Error obteniendo detalle de transportista ${codigo}:`, error.message);
+        res.status(status === 404 ? 404 : 500).json({ error: 'Error obteniendo CUIT del transportista en Finnegans.' });
+    }
+};
+
 module.exports = {
     buscarViajePorRemito,
     descargarRemitoPDF,
@@ -165,5 +187,6 @@ module.exports = {
     buscarHojasRutaRango,
     getRemitosHojaRuta,
     getDetalleRemitoCOT,
-    getTransportistas
+    getTransportistas,
+    getDetalleTransportista
 };

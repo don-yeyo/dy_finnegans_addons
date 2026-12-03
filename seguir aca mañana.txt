@@ -1,0 +1,3 @@
+- Al procesar remitos en arba, ya no mostrar grilla de remitos, es decir, no hace falta que el usuario vea esa grilla mientras esta la barra de proceso
+- Bajo el avance solo mostrar un boton de cancelar proceso y en tal caso incluir en el informe por email que se cancelo, en que punto y los remitos que pasaron o no hasta ese momento
+- En el test de recien, al finalizar salio un mensaje que dice "No se pudo enviar el resumen por email Motivo TSL handshake time out"

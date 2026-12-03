@@ -83,7 +83,8 @@ class MailerService {
         duracionMs = 0,
         cancelado = false,
         puntoCancelacion = null,
-        fechaCancelacion = null
+        fechaCancelacion = null,
+        logAttachment = null
     }) {
         const recipients = this._buildRecipients(usuarioEjecutor?.email);
         const check = this.isConfigured(recipients);
@@ -259,6 +260,7 @@ class MailerService {
                     </table>
 
                     <p style="margin-top: 20px; font-size: 11.5px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 12px;">
+                        ${logAttachment?.content ? `📎 Se adjunta el log completo de ejecución en <strong>${this._escapeHtml(logAttachment.filename || 'log_ejecucion.txt')}</strong>.<br/>` : ''}
                         Mensaje generado automáticamente por Finnegans Addons — Don Yeyo S.A.
                     </p>
                 </div>
@@ -284,8 +286,18 @@ class MailerService {
                             ? `NO PROCESADO (${r.error})`
                             : `ERROR: ${r.error}`;
                 return `- ${r.comprobante} (${r.cliente}): ${tag}`;
-            })
+            }),
+            ...(logAttachment?.content ? ['', `Log adjunto: ${logAttachment.filename || 'log_ejecucion.txt'}`] : [])
         ].join('\n');
+
+        const attachments = [];
+        if (logAttachment && logAttachment.content) {
+            attachments.push({
+                filename: logAttachment.filename || 'log_cot_arba.txt',
+                content: Buffer.from(String(logAttachment.content), 'utf8'),
+                contentType: 'text/plain; charset=utf-8'
+            });
+        }
 
         let lastError = null;
         for (let attempt = 1; attempt <= 2; attempt++) {
@@ -296,7 +308,8 @@ class MailerService {
                     to: recipients.join(', '),
                     subject,
                     text: textBody,
-                    html: htmlBody
+                    html: htmlBody,
+                    ...(attachments.length ? { attachments } : {})
                 });
 
                 console.log(`✓ [Mailer] Resumen enviado a [${recipients.join(', ')}] (MessageID: ${info.messageId})`);

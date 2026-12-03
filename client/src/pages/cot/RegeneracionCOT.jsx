@@ -18,6 +18,55 @@ const STEPS = [
 
 const DEFAULT_DAYS = Math.min(5, Math.max(1, parseInt(import.meta.env.VITE_DEFAULT_COT_DAYS || '5', 10) || 5));
 
+const DEFAULT_DEPARTURE_OFFSET_HOURS = (() => {
+    const parsed = Number(import.meta.env.VITE_DEFAULT_DEPARTURE_OFFSET_HOURS);
+    return Number.isFinite(parsed) ? parsed : 3;
+})();
+
+const getDefaultDepartureDateTime = (offsetHours = DEFAULT_DEPARTURE_OFFSET_HOURS, nowMs = Date.now()) => {
+    const target = new Date(nowMs + offsetHours * 60 * 60 * 1000);
+    const yyyy = String(target.getFullYear());
+    const mm = String(target.getMonth() + 1).padStart(2, '0');
+    const dd = String(target.getDate()).padStart(2, '0');
+    const hh = String(target.getHours()).padStart(2, '0');
+    const min = String(target.getMinutes()).padStart(2, '0');
+    return {
+        fechaPartida: `${yyyy}-${mm}-${dd}`,
+        horaPartida: `${hh}${min}`
+    };
+};
+
+const STORAGE_KEY_PATENTES_CAMION = 'dy_cot_patentes_camion';
+const STORAGE_KEY_PATENTES_ACOPLADO = 'dy_cot_patentes_acoplado';
+const MAX_PATENTES_HISTORY = 20;
+
+const loadPatentesHistory = (storageKey) => {
+    try {
+        const raw = window.localStorage.getItem(storageKey);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+            .map(p => String(p || '').toUpperCase().replace(/[^A-Z0-9]/g, ''))
+            .filter(p => p.length >= 6 && p.length <= 7)
+            .slice(0, MAX_PATENTES_HISTORY);
+    } catch (_) {
+        return [];
+    }
+};
+
+const savePatenteHistory = (storageKey, patente, prevList = []) => {
+    const normalized = String(patente || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (normalized.length < 6 || normalized.length > 7) return prevList;
+    const next = [normalized, ...prevList.filter(p => p !== normalized)].slice(0, MAX_PATENTES_HISTORY);
+    try {
+        window.localStorage.setItem(storageKey, JSON.stringify(next));
+    } catch (_) {
+        // Ignorar si localStorage no está disponible
+    }
+    return next;
+};
+
 const RegeneracionCOT = () => {
     const [currentStep, setCurrentStep] = useState(0);
     const [error, setError] = useState('');
@@ -41,22 +90,25 @@ const RegeneracionCOT = () => {
     const [loadingRemitosHrId, setLoadingRemitosHrId] = useState(null);
 
     // Paso 2: Datos de Vehículo y Transportista
-    const [cotForm, setCotForm] = useState({
+    const [cotForm, setCotForm] = useState(() => ({
         cuitTransportista: '',
         razonSocialTransportista: '',
         patente: '',
         patenteAcoplado: '',
-        fechaPartida: new Date().toISOString().split('T')[0],
-        horaPartida: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '')
-    });
+        ...getDefaultDepartureDateTime()
+    }));
     const [humanSimulation, setHumanSimulation] = useState(true);
+    const [patentesCamionHistory, setPatentesCamionHistory] = useState(() => loadPatentesHistory(STORAGE_KEY_PATENTES_CAMION));
+    const [patentesAcopladoHistory, setPatentesAcopladoHistory] = useState(() => loadPatentesHistory(STORAGE_KEY_PATENTES_ACOPLADO));
 
     // Buscador de Transportistas
     const [transportistas, setTransportistas] = useState([]);
     const [loadingTransportistas, setLoadingTransportistas] = useState(false);
+    const [loadingTransportistaCuit, setLoadingTransportistaCuit] = useState(false);
     const [transportistaSearch, setTransportistaSearch] = useState('');
     const [showTransportistas, setShowTransportistas] = useState(false);
     const transportistaRef = useRef(null);
+    const transportistaReqRef = useRef(0);
 
     // Paso 3: Proceso en segundo plano, barra de progreso y cancelación
     const [startingJob, setStartingJob] = useState(false);
@@ -88,6 +140,15 @@ const RegeneracionCOT = () => {
             }
         };
     }, []);
+
+    // Volver al inicio superior al cambiar de paso en el asistente (especialmente al pasar al Paso 2)
+    useEffect(() => {
+        window.scrollTo({ top: 0, left: 0, behavior: 'smooth' });
+        const mainContent = document.querySelector('main.content');
+        if (mainContent && typeof mainContent.scrollTo === 'function') {
+            mainContent.scrollTo({ top: 0, left: 0, behavior: 'smooth' });
+        }
+    }, [currentStep]);
 
     // Cargar viajes cuando el usuario activa la vista alternativa de acordeón o cambia el rango
     useEffect(() => {
@@ -339,6 +400,59 @@ const RegeneracionCOT = () => {
 
     // --- Handlers Paso 2 ---
 
+    const handleSeleccionarTransportista = async (t) => {
+        const reqId = ++transportistaReqRef.current;
+        const cuitPre = String(t?.cuit || '').replace(/\D/g, '');
+        const hasValidCuit = cuitPre.length === 11;
+
+        setTransportistaSearch(t.nombre);
+        setShowTransportistas(false);
+        setCotForm(prev => ({
+            ...prev,
+            razonSocialTransportista: t.razonSocial || t.nombre || '',
+            cuitTransportista: hasValidCuit ? cuitPre : ''
+        }));
+
+        if (!t?.codigo || t.codigo === 'PROPIO' || hasValidCuit) {
+            setLoadingTransportistaCuit(false);
+            return;
+        }
+
+        setLoadingTransportistaCuit(true);
+        try {
+            const res = await FinnegansService.getDetalleTransportista(t.codigo);
+            if (reqId !== transportistaReqRef.current) return;
+
+            const detalle = res.data || {};
+            const cuitResuelto = String(detalle.cuit || '').replace(/\D/g, '').substring(0, 11);
+            const razonResuelta = String(detalle.razonSocial || t.razonSocial || t.nombre || '').trim();
+
+            setCotForm(prev => ({
+                ...prev,
+                cuitTransportista: cuitResuelto,
+                razonSocialTransportista: razonResuelta || prev.razonSocialTransportista
+            }));
+
+            if (cuitResuelto) {
+                setTransportistas(prevList =>
+                    prevList.map(item =>
+                        item.codigo === t.codigo
+                            ? { ...item, cuit: cuitResuelto, razonSocial: razonResuelta || item.razonSocial }
+                            : item
+                    )
+                );
+            }
+        } catch (err) {
+            if (reqId === transportistaReqRef.current) {
+                console.error(`Error obteniendo CUIT de transportista ${t.codigo}:`, err);
+            }
+        } finally {
+            if (reqId === transportistaReqRef.current) {
+                setLoadingTransportistaCuit(false);
+            }
+        }
+    };
+
     const validarFormularioTransporte = () => {
         const cuit = String(cotForm.cuitTransportista || '').replace(/\D/g, '');
         const razonSocial = String(cotForm.razonSocialTransportista || '').trim();
@@ -395,13 +509,20 @@ const RegeneracionCOT = () => {
         setError('');
 
         try {
+            const patenteCamionNorm = String(cotForm.patente || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+            const patenteAcopladoNorm = String(cotForm.patenteAcoplado || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+            setPatentesCamionHistory(prev => savePatenteHistory(STORAGE_KEY_PATENTES_CAMION, patenteCamionNorm, prev));
+            if (patenteAcopladoNorm) {
+                setPatentesAcopladoHistory(prev => savePatenteHistory(STORAGE_KEY_PATENTES_ACOPLADO, patenteAcopladoNorm, prev));
+            }
+
             const payload = {
                 hojaRuta: viajeData?.hojaRuta || {},
                 transporte: {
                     ...cotForm,
                     cuitTransportista: String(cotForm.cuitTransportista || '').replace(/\D/g, ''),
-                    patente: String(cotForm.patente || '').toUpperCase().trim(),
-                    patenteAcoplado: String(cotForm.patenteAcoplado || '').toUpperCase().trim()
+                    patente: patenteCamionNorm,
+                    patenteAcoplado: patenteAcopladoNorm
                 },
                 remitos: selectedRemitos,
                 humanSimulation
@@ -484,6 +605,10 @@ const RegeneracionCOT = () => {
         setNroRemitoInput('');
         setCancellingJob(false);
         setError('');
+        setCotForm(prev => ({
+            ...prev,
+            ...getDefaultDepartureDateTime()
+        }));
     };
 
     const formatMoney = (val) => {
@@ -966,10 +1091,14 @@ const RegeneracionCOT = () => {
                                         boxShadow: 'var(--shadow-lg)'
                                     }}>
                                         {transportistas
-                                            .filter(t =>
-                                                t.nombre.toLowerCase().includes(transportistaSearch.toLowerCase()) ||
-                                                (t.cuit && t.cuit.includes(transportistaSearch))
-                                            )
+                                            .filter(t => {
+                                                const term = transportistaSearch.toLowerCase();
+                                                return (
+                                                    t.nombre.toLowerCase().includes(term) ||
+                                                    (t.cuit && t.cuit.includes(transportistaSearch)) ||
+                                                    (t.codigo && String(t.codigo).toLowerCase().includes(term))
+                                                );
+                                            })
                                             .slice(0, 40)
                                             .map(t => (
                                                 <div
@@ -980,19 +1109,14 @@ const RegeneracionCOT = () => {
                                                         borderBottom: '1px solid var(--border)',
                                                         fontSize: '0.9rem'
                                                     }}
-                                                    onClick={() => {
-                                                        setTransportistaSearch(t.nombre);
-                                                        setCotForm(prev => ({
-                                                            ...prev,
-                                                            razonSocialTransportista: t.razonSocial,
-                                                            cuitTransportista: t.cuit ? t.cuit.replace(/\D/g, '') : ''
-                                                        }));
-                                                        setShowTransportistas(false);
-                                                    }}
+                                                    onClick={() => handleSeleccionarTransportista(t)}
                                                     onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--surface-hover)'; }}
                                                     onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; }}
                                                 >
-                                                    <strong>{t.nombre}</strong> {t.cuit ? <span style={{ color: 'var(--text-muted)' }}>({t.cuit})</span> : ''}
+                                                    <strong>{t.nombre}</strong>{' '}
+                                                    {t.cuit
+                                                        ? <span style={{ color: 'var(--text-muted)' }}>({t.cuit})</span>
+                                                        : (t.codigo ? <span style={{ color: 'var(--text-muted)' }}>(Cód. {t.codigo})</span> : null)}
                                                 </div>
                                             ))}
                                     </div>
@@ -1020,25 +1144,48 @@ const RegeneracionCOT = () => {
                                     }}
                                     style={{ width: '100%' }}
                                 />
+                                {loadingTransportistaCuit && (
+                                    <span style={{ fontSize: '0.75rem', color: 'var(--dy-red)' }}>
+                                        Consultando CUIT en Finnegans...
+                                    </span>
+                                )}
                             </div>
                         </div>
 
                         {/* Fila 2: Patentes */}
                         <div className="form-grid">
                             <Input
+                                id="cotPatenteCamion"
+                                name="patenteCamion"
                                 label="Patente Camión *"
                                 placeholder="Ej: ABC123 o AA123BB"
                                 maxLength={7}
+                                autoComplete="on"
+                                list="cot-patentes-camion-list"
                                 value={cotForm.patente}
                                 onChange={(e) => setCotForm(prev => ({ ...prev, patente: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') }))}
                             />
                             <Input
+                                id="cotPatenteAcoplado"
+                                name="patenteAcoplado"
                                 label="Patente Acoplado (Opcional)"
                                 placeholder="Ej: GHI789"
                                 maxLength={7}
+                                autoComplete="on"
+                                list="cot-patentes-acoplado-list"
                                 value={cotForm.patenteAcoplado}
                                 onChange={(e) => setCotForm(prev => ({ ...prev, patenteAcoplado: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') }))}
                             />
+                            <datalist id="cot-patentes-camion-list">
+                                {patentesCamionHistory.map(p => (
+                                    <option key={p} value={p} />
+                                ))}
+                            </datalist>
+                            <datalist id="cot-patentes-acoplado-list">
+                                {patentesAcopladoHistory.map(p => (
+                                    <option key={p} value={p} />
+                                ))}
+                            </datalist>
                         </div>
 
                         {/* Fila 3: Fecha y Hora de Partida + Flag Simulación Humana */}

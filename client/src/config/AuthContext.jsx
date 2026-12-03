@@ -4,7 +4,20 @@ import { loginRequest } from "./msal";
 import { InteractionStatus } from "@azure/msal-browser";
 import { SystemService, setAuthTokenGetter } from '../services/api';
 
-const AuthContext = createContext(null);
+const DEFAULT_AUTH_CONTEXT = {
+    isAuthenticated: false,
+    user: null,
+    loading: true,
+    inProgress: InteractionStatus.None,
+    authError: null,
+    login: () => {},
+    logout: () => {}
+};
+
+const AuthContext = (import.meta.hot?.data?.AuthContext) || createContext(DEFAULT_AUTH_CONTEXT);
+if (import.meta.hot) {
+    import.meta.hot.data.AuthContext = AuthContext;
+}
 
 export const AuthProvider = ({ children }) => {
     const { instance, accounts, inProgress } = useMsal();
@@ -139,4 +152,4 @@ export const AuthProvider = ({ children }) => {
     );
 };
 
-export const useAuth = () => useContext(AuthContext);
+export const useAuth = () => useContext(AuthContext) || DEFAULT_AUTH_CONTEXT;

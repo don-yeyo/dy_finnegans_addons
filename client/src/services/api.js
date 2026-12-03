@@ -46,6 +46,8 @@ export const FinnegansService = {
         api.get(`/finnegans/remitos/${remitoId}/detalle-cot`),
     getTransportistas: () =>
         api.get('/finnegans/transportistas'),
+    getDetalleTransportista: (codigo) =>
+        api.get(`/finnegans/transportistas/${encodeURIComponent(codigo)}`),
 };
 
 export const COTService = {

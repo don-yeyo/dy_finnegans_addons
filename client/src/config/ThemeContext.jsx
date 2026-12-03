@@ -1,6 +1,14 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 
-const ThemeContext = createContext();
+const DEFAULT_THEME_CONTEXT = {
+    theme: 'light',
+    toggleTheme: () => {}
+};
+
+const ThemeContext = (import.meta.hot?.data?.ThemeContext) || createContext(DEFAULT_THEME_CONTEXT);
+if (import.meta.hot) {
+    import.meta.hot.data.ThemeContext = ThemeContext;
+}
 
 export const ThemeProvider = ({ children }) => {
     const [theme, setTheme] = useState(localStorage.getItem('theme') || 'light');
@@ -23,8 +31,5 @@ export const ThemeProvider = ({ children }) => {
 
 export const useTheme = () => {
     const context = useContext(ThemeContext);
-    if (!context) {
-        throw new Error('useTheme must be used within a ThemeProvider');
-    }
-    return context;
+    return context || DEFAULT_THEME_CONTEXT;
 };

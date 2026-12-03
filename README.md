@@ -18,12 +18,14 @@ Cuando un camión deja de estar disponible (avería mecánica, falla en cámara 
    - **Por Viajes Vigentes (alternativa con acordeón)**: Permite alternar al listado de Hojas de Ruta vigentes de hasta los últimos 5 días, expandir cualquiera para ver sus remitos y seleccionarlos.
    - Ambas modalidades incluyen filtro instantáneo en el cliente (por número de remito, documento interno, cliente, condición de pago, CAE o importe), acción de **Marcar / Desmarcar todos** y botón para **abrir cada remito en PDF**.
 2. **Configuración de Vehículo y Transportista**:
-   - Solicita los datos obligatorios del nuevo vehículo y transportista (razón social, CUIT de 11 dígitos, patente camión, patente acoplado opcional, fecha y hora de partida) con validaciones estrictas.
+   - Solicita los datos obligatorios del nuevo vehículo y transportista (razón social, CUIT de 11 dígitos, patente camión, patente acoplado opcional, fecha y hora de partida) con validaciones estrictas. La fecha y hora de partida se presetean automáticamente sumando `VITE_DEFAULT_DEPARTURE_OFFSET_HOURS` horas sobre la hora actual (por defecto `3` horas, contemplando cruce de medianoche), y esos valores son los que Playwright ingresa en el formulario web de ARBA. Además, los campos de patente de camión y acoplado recuerdan las últimas patentes usadas en el dispositivo y las sugieren nativamente mediante `<datalist>`.
    - Permite activar/desactivar el flag de **simulación de interacción humana** (pausas variables, movimiento de cursor, tipeo con errores y autocorrección).
    - Muestra debajo la grilla con los remitos seleccionados en el paso anterior y permite abrir cada PDF antes de confirmar.
 3. **Ejecución en Segundo Plano (o Modo Supervisor), Cancelación y Resumen por Email**:
-   - Ejecuta la automatización en `ArbaPlaywrightService` mostrando una **barra de progreso en tiempo real** con descripción clara de la etapa actual y el botón **Cancelar Proceso** para abortar inmediatamente.
-   - Al finalizar (o al cancelar), genera y envía un **email HTML con el resumen completo** (incluyendo el punto de cancelación y detalle de remitos procesados/cancelados/omitidos) a las casillas configuradas en `ALERTA_EMAIL_DESTINO` y al operador corporativo logueado.
+   - Ejecuta la automatización en `ArbaPlaywrightService` mostrando una **barra de progreso en tiempo real** con descripción clara de la etapa actual y el botón **Cancelar Proceso** para abortar inmediatamente. En Modo Supervisor (`ARBA_PLAYWRIGHT_SUPERVISOR_MODE=true`), puede activarse `ARBA_SUPERVISOR_KEEP_OPEN=true` para dejar el navegador abierto sin cierre automático al finalizar e inspeccionar visualmente el formulario completo.
+   - Prepara y normaliza los ítems del remito resolviendo el **código ARBA de 6 dígitos** desde `USR_ViewApiCOTMasivo` (`CODIGO_UNICO_PRODUCTO`) o desde `GET /api/producto/{codigo}` (`CodigoMercosur` sin puntos) con caché en memoria (`FINNEGANS_PRODUCTOS_CACHE_TTL_MIN`). Sí y solo sí un remito supera `ARBA_MAX_PRODUCTOS_TABLA` (`30` filas en `PrepareProducto.do`), consulta `ProductoFamiliaCodigo` en lotes paralelos (`FINNEGANS_PRODUCTOS_CONCURRENCY`) y aplica un **agrupamiento escalonado por familia** configurable en `ARBA_AGRUPAMIENTO_FAMILIAS_JSON` (`PAS` -> `190220 PASTAS FRESCAS`, `HOJ` -> `210690 TAPAS Y PASCUALINAS`, `PAN`/`FIE` -> `210690 PANIFICADOS/TORTILLAS`, `DER` -> `210690 VAINILLAS/PIONONOS`), deteniéndose de inmediato apenas las filas restantes no superen el límite.
+   - Resuelve el domicilio de entrega (`Tipo: 2`) desde `GET /api/cliente/{codigo}` + `GET /api/localidad/{codigo}` con tabla de mapeo de las 24 provincias Finnegans -> ARBA, separando calle y altura, y automatiza en ARBA la carga completa de destinatario, todos los ítems de productos, la documentación respaldatoria (`REMITO R`, prefijo/número, fecha e importe) y el avance hasta `PreConfirmacion.do` (y confirmación definitiva si `ARBA_FINAL_CONFIRM_ENABLED=true`, aguardando la transición real hacia `SaveCodigo.do`). Para lotes de múltiples remitos, reutiliza la sesión iniciada volviendo a `#cmenu > li:nth-child(1) > a` (con recuperación automática vía SSO si la sesión caducó), sincroniza la carga real de DOM/scripts/AJAX en cada pantalla, registra cualquier diálogo JS nativo en el log y cierra sesión limpiamente al finalizar.
+   - Al finalizar (o al cancelar), genera y envía un **email HTML con el resumen completo** (incluyendo el punto de cancelación y detalle de remitos procesados/cancelados/omitidos) junto con un **archivo `.txt` adjunto con el log completo generado en memoria** (sin uso de disco local, compatible con despliegues serverless) a las casillas configuradas en `ALERTA_EMAIL_DESTINO` y al operador corporativo logueado.
 
 ## Seguridad y Autenticación
 
@@ -72,23 +74,42 @@ npm run install-all
 | `FINNEGANS_REMITO_SEARCH_DAYS` | Ventana de días para localizar remitos | `30` |
 | `FINNEGANS_FIRMA_REMITOS_REPORT` | Reporte de remitos para localizar viaje | `AnalisisFirmaRemitosDY` |
 | `FINNEGANS_DESPACHOS_HDR_REPORT` | Reporte de remitos por Hoja de Ruta | `USR_Despachos_x_HDRDY` |
-| `FINNEGANS_COT_MASIVO_REPORT` | Reporte de cabecera y detalle COT | `USR_ViewApiCOTMasivo` |
+| `FINNEGANS_COT_MASIVO_REPORT` | Reporte de cabecera y detalle COT (incluye código ARBA por producto) | `USR_ViewApiCOTMasivo` |
 | `FINNEGANS_DETALLE_TX_REPORT` | Reporte de identificación de transacción | `DETALLEXTRANSACCION` |
+| `FINNEGANS_PRODUCTOS_CACHE_TTL_MIN` | TTL en minutos del caché en memoria para códigos ARBA y fichas de productos | `120` |
+| `FINNEGANS_PRODUCTOS_CONCURRENCY` | Concurrencia máxima para consultar `GET /api/producto/{codigo}` al resolver familias (> límite ARBA) | `6` |
 | `FG_PDF_AUTH`, `FG_PDF_AUTH_CLIENTID`, `FG_PDF_AUTH_CLIENTSECRET`, `FG_REPORT_ID`, `FG_PDF` | Endpoints y credenciales de Finnegans GO PDF | `https://go.finneg.com/...` |
 | `ARBA_COT_USER` / `ARBA_COT_PASSWORD` / `ARBA_CUIT_EMPRESA` | Credenciales y CUIT para ARBA COT | `30643380265` |
 | `ARBA_COT_URL` | URL de presentación directa HTTP COT | `https://cot.test.arba.gov.ar/...` |
 | `ARBA_COT_MODE` | Modo de ejecución (`PLAYWRIGHT` o `HTTP_TXT`) | `PLAYWRIGHT` |
+| `ARBA_FINAL_CONFIRM_ENABLED` | `true` ejecuta el clic final en `PreConfirmacion.do` emitiendo COT real; `false` detiene en resumen para pruebas seguras | `true` |
+| `ARBA_DOC_TIPO_COMPROBANTE` | Tipo de comprobante por defecto en Documentación Respaldatoria | `REMITO R` |
 | `ARBA_PLAYWRIGHT_SUPERVISOR_MODE` | `true` abre el navegador visible para auditar clics; `false` ejecuta en segundo plano | `false` |
-| `ARBA_SUPERVISOR_HOLD_OPEN_MS` | Tiempo (ms) que queda abierto el navegador al finalizar en Modo Supervisor | `30000` |
+| `ARBA_SUPERVISOR_KEEP_OPEN` | `true` deja abierto el navegador al finalizar en Modo Supervisor para inspección manual (sin cierre automático) | `false` |
+| `ARBA_SUPERVISOR_MAX_ITEMS` | Cantidad máxima de ítems de producto a cargar en Modo Supervisor (`0` = todos los ítems del remito) | `0` |
+| `ARBA_MAX_PRODUCTOS_TABLA` | Máximo de filas admitido por la grilla de productos de ARBA (`PrepareProducto.do`) | `30` |
+| `ARBA_PRODUCTO_AGREGAR_RETRIES` | Reintentos automáticos al presionar `botonAgregar` en `PrepareProducto.do` si la fila siguiente no se habilita de inmediato | `2` |
+| `ARBA_AGRUPAR_PRODUCTOS_EXCEDENTE` | `true` activa el agrupamiento escalonado por familia de producto sí y solo sí el remito supera `ARBA_MAX_PRODUCTOS_TABLA` | `true` |
+| `ARBA_AGRUPAMIENTO_FAMILIAS_JSON` | Array JSON ordenado con las reglas de agrupamiento escalonado (`familias`, `codigoArba`, `descripcion`) | `[{"familias":["PAS"],...}]` |
+| `ARBA_JOB_LOG_MAX_LINES` | Tope de líneas del log en memoria adjunto como `.txt` en el correo resumen | `2000` |
+| `ARBA_SUPERVISOR_HOLD_OPEN_MS` | Tiempo (ms) que queda abierto el navegador al finalizar en Modo Supervisor (si `ARBA_SUPERVISOR_KEEP_OPEN=false`) | `30000` |
 | `ARBA_PLAYWRIGHT_HEADLESS` | Ejecutar navegador en segundo plano (cuando Supervisor es `false`) | `true` |
 | `ARBA_PLAYWRIGHT_CHANNEL` | Canal del navegador (`chrome`, `msedge` o vacío) | `chrome` |
 | `ARBA_PLAYWRIGHT_TARGET_URL` | URL inicial del trámite en la plataforma web ARBA COT | `https://www.arba.gov.ar/GuiaTramites/...` |
+| `ARBA_LOGOUT_URL` | URL directa de cierre de sesión en ARBA COT al finalizar el lote | `https://cot.arba.gov.ar/TransporteBienes/Logout` |
 | `ARBA_PLAYWRIGHT_TIMEOUT_MS` | Timeout de navegación Playwright (ms) | `60000` |
+| `ARBA_CONFIRM_TIMEOUT_MS` | Timeout dedicado (ms) para esperar la respuesta de `SaveCodigo.do` tras confirmar el COT | `60000` |
+| `ARBA_LOCALIDAD_AJAX_RETRIES` | Reintentos automáticos si la recarga AJAX de localidades (`#SEL2...Localidades`) demora | `2` |
+| `ARBA_PLAYWRIGHT_LOCALE`, `ARBA_PLAYWRIGHT_ACCEPT_LANGUAGE` | Configuración regional (`es-AR`) y cabecera `Accept-Language` del navegador (Supervisor y Headless) | `es-AR` |
+| `ARBA_PLAYWRIGHT_USER_AGENT` | User-Agent opcional explícito (vacío = se genera desde la versión real de Chrome sin `HeadlessChrome`) | _(auto)_ |
+| `ARBA_PLAYWRIGHT_VIEWPORT_WIDTH`, `ARBA_PLAYWRIGHT_VIEWPORT_HEIGHT` | Resolución de ventana utilizada en modo headless | `1366`, `900` |
 | `ARBA_PLAYWRIGHT_HUMAN_SIMULATION` | Activar pausas, tipeo y corrección humana | `true` |
 | `ARBA_HUMAN_MIN_DELAY_MS`, `ARBA_HUMAN_MAX_DELAY_MS`, `ARBA_HUMAN_ACTION_PAUSE_MS`, `ARBA_HUMAN_TYPO_PROBABILITY` | Parámetros de simulación humana | `60`, `180`, `450`, `0.12` |
 | `ARBA_WEB_CUIT`, `ARBA_WEB_CLAVE_CIT` | Credenciales de ingreso web ARBA (CUIT y Clave CIT) | `30643380265`, `...` |
 | `ARBA_ORIGEN_PROVINCIA_TEMP`, `ARBA_ORIGEN_PROVINCIA`, `ARBA_ORIGEN_LOCALIDAD_VALUE`, `ARBA_ORIGEN_CALLE`, `ARBA_ORIGEN_NUMERO` | Datos fijos de origen del emisor para el formulario web ARBA | `C`, `B`, `8029`, `Elguea Román`, `552` |
-| `ARBA_SEL_*` | Selectores DOM configurables para cada paso de la web de ARBA (`ARBA_SEL_INICIAR_TRAMITE`, `ARBA_SEL_LOGIN_CUIT`, etc.) | `#CUIT`, `#clave_Cuit`, ... |
+| `ARBA_RECORRIDO_URBANO_LOCALIDAD_VALUE`, `ARBA_RECORRIDO_URBANO_CALLE` | Localidad (`#SEL2recorridoUrbanoLocalidad`) y calle del recorrido urbano en ARBA | `8029`, `Elguea Román` |
+| `ARBA_ITEM_UNIDAD_MEDIDA_DEFAULT`, `ARBA_ITEM_UNIDAD_MEDIDA_PROPIA_DEFAULT` | Valores por defecto de unidad de medida ARBA (`3`) y propia (`Unidades`) para carga de productos | `3`, `Unidades` |
+| `ARBA_SEL_*` | Selectores DOM configurables para cada paso de la web de ARBA (`ARBA_SEL_INICIAR_TRAMITE`, `ARBA_SEL_DESTINATARIO_*`, `ARBA_SEL_ITEM_*`, etc.) | `#CUIT`, `#auxDestinatarioCuit`, ... |
 | `ALERTA_SMTP_HOST`, `ALERTA_SMTP_PORT`, `ALERTA_SMTP_SECURE`, `ALERTA_SMTP_USER`, `ALERTA_SMTP_PASSWORD` | Configuración del servidor SMTP | `smtp-mail.outlook.com` |
 | `ALERTA_SMTP_TLS_MIN_VERSION`, `ALERTA_SMTP_TLS_MAX_VERSION`, `ALERTA_SMTP_TIMEOUT_MS` | Versión TLS (evita timeout de handshake STARTTLS) y timeout SMTP (ms) | `TLSv1.2`, `TLSv1.2`, `20000` |
 | `ALERTA_SMTP_NAME`, `ALERTA_EMAIL_REMITENTE`, `ALERTA_EMAIL_DESTINO`, `ALERTA_SMTP_SUBJECT` | Remitente, destinatarios (coma) y asunto | `admin@donyeyo.com.ar` |
@@ -101,6 +122,8 @@ npm run install-all
 | `VITE_AZURE_AD_CLIENT_ID` | Client ID de Entra ID para MSAL | `0d162b93-...` |
 | `VITE_AZURE_AD_TENANT_ID` | Tenant ID de Entra ID para MSAL | `fd8a7e94-...` |
 | `VITE_DEV_AUTH_BYPASS` | Solicita bypass local en modo `DEV` (validado en backend) | `false` |
+| `VITE_DEFAULT_COT_DAYS` | Días por defecto para el listado alternativo de viajes vigentes (1 a 5) | `5` |
+| `VITE_DEFAULT_DEPARTURE_OFFSET_HOURS` | Horas a sumar sobre la hora actual para presetear Fecha y Hora de Partida en Paso 2 | `3` |
 
 ### Ejecución
 
@@ -146,6 +169,7 @@ dy_finnegans_addons/
 - `GET /api/finnegans/remitos/:id/pdf?docNroInt=X` — Obtener PDF del remito (Finnegans GO o PDF generado de respaldo)
 - `GET /api/finnegans/remitos/:id/detalle-cot` — Cabecera y productos del remito para COT
 - `GET /api/finnegans/transportistas` — Lista de transportistas activos
+- `GET /api/finnegans/transportistas/:codigo` — Detalle y CUIT real (`IdentificacionTributariaNumero` sin guiones) de un transportista/proveedor
 - `GET /api/finnegans/hojas-ruta/rango?dias=X` — Hojas de ruta por rango de días
 - `GET /api/finnegans/hojas-ruta/:id/remitos` — Remitos vinculados a una hoja de ruta
 

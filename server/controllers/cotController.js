@@ -10,6 +10,34 @@ const finnegans = new FinnegansService();
 const jobsStore = new Map();
 const jobControlStore = new Map();
 const JOB_RETENTION_MS = 2 * 60 * 60 * 1000; // 2 horas
+const JOB_LOG_MAX_LINES = parseInt(process.env.ARBA_JOB_LOG_MAX_LINES, 10) || 2000;
+
+/**
+ * Crea un recolector de logs en memoria por lote (sin acceso a disco, apto serverless/Netlify).
+ */
+function _createMemoryLogger(timeZone = process.env.ARBA_TIMEZONE || 'America/Argentina/Buenos_Aires') {
+    const lines = [];
+    let lastProgressMsg = '';
+
+    const append = (level = 'info', msg = '') => {
+        if (lines.length >= JOB_LOG_MAX_LINES) {
+            if (lines.length === JOB_LOG_MAX_LINES) {
+                lines.push(`[LOG_TRUNCATED] Límite máximo alcanzado (${JOB_LOG_MAX_LINES} líneas).`);
+            }
+            return;
+        }
+        const ts = new Date().toLocaleString('sv-SE', { timeZone, hour12: false });
+        lines.push(`[${ts}] [${String(level).toUpperCase()}] ${msg}`);
+    };
+
+    const appendProgress = (msg) => {
+        if (!msg || msg === lastProgressMsg) return;
+        lastProgressMsg = msg;
+        append('progress', msg);
+    };
+
+    return { lines, append, appendProgress };
+}
 
 /**
  * Limpia jobs antiguos finalizados para evitar crecimiento indefinido de memoria.
@@ -78,8 +106,39 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
 
     const total = remitos.length;
     const arbaPlaywright = new ArbaPlaywrightService();
+    const logger = _createMemoryLogger();
+    let arbaSession = null;
+
+    logger.append('info', `=== INICIO JOB ${jobId} ===`);
+    logger.append('info', `Operador: ${usuarioEjecutor?.name || '-'} (${usuarioEjecutor?.email || '-'})`);
+    logger.append('info', `Hoja de Ruta: ${hojaRuta?.DOCNROINTERNO || hojaRuta?.docNroInternal || '-'} | Viaje: ${hojaRuta?.VIAJE || '-'}`);
+    logger.append('info', `Transporte: ${transporte?.razonSocialTransportista || '-'} (CUIT: ${transporte?.cuitTransportista || '-'}) | Patente: ${transporte?.patente || '-'} | Acoplado: ${transporte?.patenteAcoplado || 'N/A'} | Salida: ${transporte?.fechaPartida || '-'} ${transporte?.horaPartida || '-'}`);
+    logger.append('info', `Remitos seleccionados (${total}): ${remitos.map(r => r.comprobante || r.docNroInt || r.id).join(', ')}`);
+    logger.append('info', `Config ARBA: mode=${arbaPlaywright.cotMode} supervisor=${arbaPlaywright.supervisorMode} finalConfirm=${arbaPlaywright.finalConfirmEnabled} maxTabla=${arbaPlaywright.maxProductosTabla} agruparExcedente=${arbaPlaywright.agruparProductosExcedente}`);
 
     try {
+        if (arbaPlaywright.cotMode !== 'HTTP_TXT') {
+            job.percent = 4;
+            job.currentStepDescription = 'Iniciando navegador y autenticando sesión única en ARBA...';
+            logger.appendProgress(job.currentStepDescription);
+            arbaSession = await arbaPlaywright.iniciarSesionArba({
+                humanSimulation,
+                isCancelled: () => control.cancelled,
+                onLog: logger.append,
+                onBrowserStarted: ({ browser, context }) => {
+                    control.activeBrowser = browser;
+                    control.activeContext = context;
+                },
+                onProgress: (stepMsg, subPercent) => {
+                    if (control.cancelled) return;
+                    const pct = Math.min(8, Math.max(4, Math.round(Number(subPercent) || 4)));
+                    job.percent = Math.max(job.percent, pct);
+                    job.currentStepDescription = stepMsg;
+                    logger.appendProgress(stepMsg);
+                }
+            });
+        }
+
         for (let i = 0; i < total; i++) {
             if (control.cancelled) {
                 _marcarRestantesComoOmitidos(job, i);
@@ -99,6 +158,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
             };
             job.percent = Math.max(job.percent, Math.round(basePct + spanPct * 0.08));
             job.currentStepDescription = `Remito ${i + 1} de ${total} (${remitoLabel}): Consultando cabecera y detalle de productos en Finnegans...`;
+            logger.appendProgress(job.currentStepDescription);
 
             try {
                 const detalleRaw = await finnegans.getDetalleRemitoCOT(remito.id);
@@ -122,34 +182,72 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                 }
 
                 const cabecera = filasReporte[0];
-                const productos = filasReporte.map(fila => ({
-                    codigoArba: fila.CODIGO_UNICO_PRODUCTO,
-                    unidadMedida: fila.RENTAS_CODIGO_UNIDAD_MEDIDA,
-                    cantidad: fila.CANTIDAD,
-                    codigoPropio: fila.PROPIO_CODIGO_PRODUCTO,
-                    descripcion: fila.PROPIO_DESCRIPCION_PRODUCTO,
-                    unidadDescripcion: fila.PROPIO_DESCRIPCION_UNIDAD_MEDIDA,
-                    cantidadAjustada: fila.CANTIDAD_AJUSTADA
-                }));
+                const [productos, destinatario] = await Promise.all([
+                    finnegans.prepararItemsArbaDesdeDetalle(filasReporte),
+                    finnegans.resolverDestinatarioEntrega(remito, cabecera)
+                ]);
+                logger.append('info', `Remito ${remitoLabel}: ${productos.length} ítem(s) en Finnegans | Destinatario CUIT=${destinatario?.cuit || '-'} Prov=${destinatario?.provinciaArbaCode || '-'} Loc="${destinatario?.localidadNombre || '-'}" Calle="${destinatario?.calle || '-'} ${destinatario?.numero || ''}"`);
 
-                const resPlaywright = await arbaPlaywright.procesarRemito({
-                    remito,
-                    cabecera,
-                    productos,
-                    transporte,
-                    humanSimulation,
-                    isCancelled: () => control.cancelled,
-                    onBrowserStarted: ({ browser, context }) => {
-                        control.activeBrowser = browser;
-                        control.activeContext = context;
-                    },
-                    onProgress: (stepMsg, subPercent) => {
-                        if (control.cancelled) return;
-                        const normalizedSub = Math.min(100, Math.max(0, Number(subPercent) || 0)) / 100;
-                        job.percent = Math.min(90, Math.round(basePct + spanPct * (0.1 + 0.9 * normalizedSub)));
-                        job.currentStepDescription = `Remito ${i + 1} de ${total} (${remitoLabel}): ${stepMsg}`;
+                let productosParaArba = productos;
+                if (productos.length > arbaPlaywright.maxProductosTabla && arbaPlaywright.agruparProductosExcedente) {
+                    logger.append(
+                        'warn',
+                        `Remito ${remitoLabel}: ${productos.length} ítems superan límite ARBA (${arbaPlaywright.maxProductosTabla}). Consultando ProductoFamiliaCodigo en Finnegans para agrupamiento escalonado...`
+                    );
+                    productosParaArba = await finnegans.enriquecerFamiliasProductos(productos, logger.append);
+                }
+
+                let resPlaywright;
+                if (arbaPlaywright.cotMode === 'HTTP_TXT') {
+                    resPlaywright = await arbaPlaywright.procesarRemito({
+                        remito,
+                        cabecera,
+                        destinatario,
+                        productos: productosParaArba,
+                        transporte,
+                        humanSimulation,
+                        isCancelled: () => control.cancelled,
+                        onLog: logger.append,
+                        onProgress: (stepMsg, subPercent) => {
+                            if (control.cancelled) return;
+                            const normalizedSub = Math.min(100, Math.max(0, Number(subPercent) || 0)) / 100;
+                            job.percent = Math.min(90, Math.round(basePct + spanPct * (0.1 + 0.9 * normalizedSub)));
+                            job.currentStepDescription = `Remito ${i + 1} de ${total} (${remitoLabel}): ${stepMsg}`;
+                            logger.appendProgress(job.currentStepDescription);
+                        }
+                    });
+                } else {
+                    if (!arbaSession || !arbaSession.activePage || arbaSession.activePage.isClosed()) {
+                        logger.append('warn', `Sesión ARBA no disponible antes de remito ${remitoLabel}; reabriendo navegador...`);
+                        arbaSession = await arbaPlaywright.iniciarSesionArba({
+                            humanSimulation,
+                            isCancelled: () => control.cancelled,
+                            onLog: logger.append,
+                            onBrowserStarted: ({ browser, context }) => {
+                                control.activeBrowser = browser;
+                                control.activeContext = context;
+                            }
+                        });
                     }
-                });
+
+                    resPlaywright = await arbaPlaywright.procesarRemitoEnSesion(arbaSession, {
+                        remito,
+                        cabecera,
+                        destinatario,
+                        productos: productosParaArba,
+                        transporte,
+                        humanSimulation,
+                        isCancelled: () => control.cancelled,
+                        onLog: logger.append,
+                        onProgress: (stepMsg, subPercent) => {
+                            if (control.cancelled) return;
+                            const normalizedSub = Math.min(100, Math.max(0, Number(subPercent) || 0)) / 100;
+                            job.percent = Math.min(90, Math.round(basePct + spanPct * (0.1 + 0.9 * normalizedSub)));
+                            job.currentStepDescription = `Remito ${i + 1} de ${total} (${remitoLabel}): ${stepMsg}`;
+                            logger.appendProgress(job.currentStepDescription);
+                        }
+                    });
+                }
 
                 if (resPlaywright.cancelled || control.cancelled) {
                     const punto = control.cancelledAtStep || job.currentStepDescription;
@@ -192,9 +290,14 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                     detalle: resPlaywright.detalle,
                     archivo: resPlaywright.archivo
                 };
+                logger.append(
+                    resPlaywright.success ? 'info' : 'error',
+                    `Resultado ${remitoLabel}: status=${job.results[i].status} nroCOT=${job.results[i].nroCOT || '-'}${job.results[i].error ? ` error="${job.results[i].error}"` : ''}`
+                );
             } catch (remitoErr) {
                 if (control.cancelled) {
                     const punto = control.cancelledAtStep || job.currentStepDescription;
+                    logger.append('warn', `Remito ${remitoLabel} cancelado en "${punto}".`);
                     job.results[i] = {
                         ...job.results[i],
                         pending: false,
@@ -208,6 +311,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                 }
 
                 console.error(`[COT Job ${jobId}] Error controlado en remito ${remitoLabel}:`, remitoErr.message);
+                logger.append('error', `Excepción controlada en remito ${remitoLabel}: ${remitoErr.stack || remitoErr.message}`);
                 job.results[i] = {
                     ...job.results[i],
                     pending: false,
@@ -224,10 +328,39 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
         const wasCancelled = control.cancelled;
         const puntoCancelacion = control.cancelledAtStep || job.currentStepDescription;
 
+        if (arbaSession) {
+            if (!wasCancelled) {
+                job.currentStepDescription = 'Cerrando sesión en ARBA...';
+            }
+            await arbaPlaywright.cerrarSesionArba(arbaSession, {
+                humanSimulation,
+                isCancelled: () => control.cancelled,
+                forceClose: control.cancelled,
+                onLog: logger.append
+            }).catch(() => {});
+            arbaSession = null;
+            control.activeContext = null;
+            control.activeBrowser = null;
+        }
+
         job.percent = wasCancelled ? Math.min(95, Math.max(5, job.percent)) : 95;
         job.currentStepDescription = wasCancelled
             ? 'Proceso cancelado. Generando y enviando resumen por email...'
             : 'Generando resumen y enviando notificación por email...';
+
+        logger.append('info', `=== FIN LOTE ${jobId} (cancelado=${wasCancelled}, duración=${((Date.now() - job.startedAtMs) / 1000).toFixed(1)}s) ===`);
+
+        const hrTag = String(hojaRuta?.DOCNROINTERNO || hojaRuta?.docNroInternal || 'LOTE')
+            .replace(/[^a-zA-Z0-9_-]/g, '_')
+            .replace(/_+/g, '_');
+        const tsTag = new Date().toLocaleString('sv-SE', {
+            timeZone: process.env.ARBA_TIMEZONE || 'America/Argentina/Buenos_Aires',
+            hour12: false
+        }).replace(/[-: ]/g, (ch) => (ch === ' ' ? '_' : ''));
+        const logAttachment = {
+            filename: `log_cot_${hrTag}_${tsTag}.txt`,
+            content: logger.lines.join('\r\n')
+        };
 
         const mailer = new MailerService();
         const emailSummary = await mailer.enviarResumenRegeneracionCOT({
@@ -239,7 +372,8 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
             duracionMs: Date.now() - job.startedAtMs,
             cancelado: wasCancelled,
             puntoCancelacion: wasCancelled ? puntoCancelacion : null,
-            fechaCancelacion: control.cancelRequestedAt
+            fechaCancelacion: control.cancelRequestedAt,
+            logAttachment
         });
 
         job.emailSummary = emailSummary;
@@ -268,6 +402,14 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
         job.finishedAt = new Date().toISOString();
         job.currentStepDescription = `Proceso interrumpido: ${fatalErr.message}`;
     } finally {
+        if (arbaSession) {
+            await arbaPlaywright.cerrarSesionArba(arbaSession, {
+                humanSimulation,
+                isCancelled: () => control.cancelled,
+                forceClose: control.cancelled,
+                onLog: logger?.append
+            }).catch(() => {});
+        }
         control.activeContext = null;
         control.activeBrowser = null;
     }

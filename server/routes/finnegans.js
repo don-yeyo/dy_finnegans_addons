@@ -9,7 +9,8 @@ const {
     buscarHojasRutaRango,
     getRemitosHojaRuta,
     getDetalleRemitoCOT,
-    getTransportistas
+    getTransportistas,
+    getDetalleTransportista
 } = require('../controllers/finnegansController');
 const { requireAuth, requireCOTPermission } = require('../middleware/authMiddleware');
 
@@ -18,6 +19,9 @@ router.use(requireAuth, requireCOTPermission);
 
 // Lista de transportistas habilitados
 router.get('/transportistas', getTransportistas);
+
+// Detalle y CUIT real (IdentificacionTributariaNumero) de un transportista/proveedor
+router.get('/transportistas/:codigo', getDetalleTransportista);
 
 // Buscar viaje (Hoja de Ruta) y remitos asociados a partir de un nro de remito
 router.get('/remitos/buscar-viaje', buscarViajePorRemito);
