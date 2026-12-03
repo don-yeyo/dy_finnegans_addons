@@ -5,10 +5,27 @@
   "main": "server/index.js",
   "scripts": {
     "dev": "concurrently \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
-    "install-all": "npm install --prefix server && npm install --prefix client --include=dev",
+    "install-all": "npm install && npm install --prefix server && npm install --prefix client --include=dev",
     "server": "npm run dev --prefix server",
     "client": "npm run dev --prefix client",
     "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "dependencies": {
+    "@netlify/blobs": "^11.1.12",
+    "@sparticuz/chromium-min": "^158.0.0",
+    "axios": "^1.13.6",
+    "cors": "^2.8.6",
+    "dotenv": "^17.3.1",
+    "express": "^5.2.1",
+    "express-rate-limit": "^8.3.1",
+    "form-data": "^4.0.2",
+    "helmet": "^8.1.0",
+    "morgan": "^1.10.1",
+    "nodemailer": "^10.6.0",
+    "pdfkit": "^0.20.2",
+    "playwright-core": "^1.65.2",
+    "serverless-http": "^3.2.0",
+    "xml2js": "^0.6.2"
   },
   "devDependencies": {
     "concurrently": "^9.2.1"
