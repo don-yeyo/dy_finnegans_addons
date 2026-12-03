@@ -23,6 +23,11 @@ const DEFAULT_DEPARTURE_OFFSET_HOURS = (() => {
     return Number.isFinite(parsed) ? parsed : 3;
 })();
 
+const JOB_POLL_INTERVAL_MS = Math.max(
+    1000,
+    parseInt(import.meta.env.VITE_JOB_POLL_INTERVAL_MS, 10) || 2500
+);
+
 const getDefaultDepartureDateTime = (offsetHours = DEFAULT_DEPARTURE_OFFSET_HOURS, nowMs = Date.now()) => {
     const target = new Date(nowMs + offsetHours * 60 * 60 * 1000);
     const yyyy = String(target.getFullYear());
@@ -574,7 +579,7 @@ const RegeneracionCOT = () => {
             };
 
             await pollEstado();
-            pollingRef.current = setInterval(pollEstado, 1000);
+            pollingRef.current = setInterval(pollEstado, JOB_POLL_INTERVAL_MS);
         } catch (err) {
             const msg = err.response?.data?.error || 'No se pudo iniciar la regeneración masiva.';
             setError(msg);

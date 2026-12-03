@@ -1,10 +1,11 @@
 [build]
   command = "npm run install-all && npm run build --prefix client"
   publish = "client/dist"
-  functions = "server"
+  functions = "netlify/functions"
 
 [functions]
   node_bundler = "esbuild"
+  external_node_modules = ["playwright-core", "@sparticuz/chromium-min", "@netlify/blobs", "pdfkit"]
 
 [[redirects]]
   from = "/api/*"

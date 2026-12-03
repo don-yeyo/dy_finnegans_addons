@@ -7,11 +7,15 @@ const tls = require('tls');
 require('dotenv').config();
 
 // Cargar certificados raíz del sistema operativo (necesario detrás de proxies corporativos/antivirus)
-if (typeof tls.setDefaultCACertificates === 'function' && typeof tls.getCACertificates === 'function') {
-    tls.setDefaultCACertificates([
-        ...tls.getCACertificates('default'),
-        ...tls.getCACertificates('system')
-    ]);
+try {
+    if (typeof tls.setDefaultCACertificates === 'function' && typeof tls.getCACertificates === 'function') {
+        tls.setDefaultCACertificates([
+            ...tls.getCACertificates('default'),
+            ...tls.getCACertificates('system')
+        ]);
+    }
+} catch (err) {
+    console.warn('[TLS] No se pudieron cargar certificados del sistema:', err.message);
 }
 process.on('uncaughtException', (err) => {
     console.error('[CRITICAL] Uncaught Exception:', err);
@@ -21,6 +25,7 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 
 // rate-limit: Protección Anti-DOS (Máximo 1000 reqs / IP cada 15 min)
@@ -61,9 +66,11 @@ app.use((err, req, res, next) => {
     res.status(500).json({ error: 'Error interno del servidor.' });
 });
 
-// Iniciar el servidor
-app.listen(PORT, () => {
-    console.log(`[Finnegans Addons] v1.0.4 - Server running on port ${PORT}`);
-});
+// Iniciar el servidor únicamente en ejecución directa fuera de entorno serverless
+if (require.main === module && process.env.NETLIFY !== 'true') {
+    app.listen(PORT, () => {
+        console.log(`[Finnegans Addons] v1.0.4 - Server running on port ${PORT}`);
+    });
+}
 
 module.exports = app;

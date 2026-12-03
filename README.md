@@ -5,8 +5,8 @@ Sistema web interno (**Don Yeyo Tools** en escritorio y **Tools** en vista móvi
 ## Stack Tecnológico
 
 - **Frontend**: React 19 + Vite (Montserrat, CSS Variables, Glassmorphism, Dark/Light mode, MSAL Microsoft 365)
-- **Backend**: Node.js + Express 5
-- **Integraciones**: Finnegans ERP API (OAuth2), Finnegans GO PDF (con fallback PDF local vía PDFKit), ARBA COT (Playwright Headless en segundo plano + HTTP multipart), Email SMTP (Nodemailer)
+- **Backend**: Node.js + Express 5 (soporte dual: servidor local + Netlify Functions & Background Functions)
+- **Integraciones**: Finnegans ERP API (OAuth2), Finnegans GO PDF (con fallback PDF local vía PDFKit), ARBA COT (`playwright-core` local con Chrome o serverless en Netlify mediante `@sparticuz/chromium-min` + `@netlify/blobs`), Email SMTP (Nodemailer)
 
 ## Funcionalidades
 
@@ -26,6 +26,16 @@ Cuando un camión deja de estar disponible (avería mecánica, falla en cámara 
    - Prepara y normaliza los ítems del remito resolviendo el **código ARBA de 6 dígitos** desde `USR_ViewApiCOTMasivo` (`CODIGO_UNICO_PRODUCTO`) o desde `GET /api/producto/{codigo}` (`CodigoMercosur` sin puntos) con caché en memoria (`FINNEGANS_PRODUCTOS_CACHE_TTL_MIN`). Sí y solo sí un remito supera `ARBA_MAX_PRODUCTOS_TABLA` (`30` filas en `PrepareProducto.do`), consulta `ProductoFamiliaCodigo` en lotes paralelos (`FINNEGANS_PRODUCTOS_CONCURRENCY`) y aplica un **agrupamiento escalonado por familia** configurable en `ARBA_AGRUPAMIENTO_FAMILIAS_JSON` (`PAS` -> `190220 PASTAS FRESCAS`, `HOJ` -> `210690 TAPAS Y PASCUALINAS`, `PAN`/`FIE` -> `210690 PANIFICADOS/TORTILLAS`, `DER` -> `210690 VAINILLAS/PIONONOS`), deteniéndose de inmediato apenas las filas restantes no superen el límite.
    - Resuelve el domicilio de entrega (`Tipo: 2`) desde `GET /api/cliente/{codigo}` + `GET /api/localidad/{codigo}` con tabla de mapeo de las 24 provincias Finnegans -> ARBA, separando calle y altura, y automatiza en ARBA la carga completa de destinatario, todos los ítems de productos, la documentación respaldatoria (`REMITO R`, prefijo/número, fecha e importe) y el avance hasta `PreConfirmacion.do` (y confirmación definitiva si `ARBA_FINAL_CONFIRM_ENABLED=true`, aguardando la transición real hacia `SaveCodigo.do`). Para lotes de múltiples remitos, reutiliza la sesión iniciada volviendo a `#cmenu > li:nth-child(1) > a` (con recuperación automática vía SSO si la sesión caducó), sincroniza la carga real de DOM/scripts/AJAX en cada pantalla, registra cualquier diálogo JS nativo en el log y cierra sesión limpiamente al finalizar.
    - Al finalizar (o al cancelar), genera y envía un **email HTML con el resumen completo** (incluyendo el punto de cancelación y detalle de remitos procesados/cancelados/omitidos) junto con un **archivo `.txt` adjunto con el log completo generado en memoria** (sin uso de disco local, compatible con despliegues serverless) a las casillas configuradas en `ALERTA_EMAIL_DESTINO` y al operador corporativo logueado.
+
+## Despliegue en Netlify (Background Functions + Blobs + Chromium Serverless)
+
+La aplicación utiliza una **arquitectura dual automática**:
+- **En desarrollo local (Windows)**: utiliza `Map` en memoria y `setImmediate`, lanzando Chrome local vía `playwright-core` (admite Modo Supervisor visible y segundo plano headless).
+- **En Netlify (`NETLIFY=true`)**:
+  - `POST /api/cot/regenerar-lote` registra el estado inicial del lote en **Netlify Blobs** (`@netlify/blobs`, con consistencia fuerte) y despacha la Background Function **`/.netlify/functions/cot-worker-background`** (hasta 15 minutos de ejecución continua), autenticada internamente mediante `INTERNAL_WORKER_SECRET` (`x-internal-worker-secret`).
+  - El worker actualiza el progreso de forma throttled en `job:<jobId>` y consulta periódicamente `cancel:<jobId>` (clave separada para evitar condiciones de carrera si el usuario presiona **Cancelar Proceso**).
+  - `ArbaPlaywrightService` cambia automáticamente a **`@sparticuz/chromium-min`** (`ARBA_CHROMIUM_PACK_URL`), fuerza `headless: true` y bloquea fuentes, media y widget de chat (`msj.arba.gov.ar`) para mantener bajo el consumo de memoria RAM.
+  - Los entrypoints viven en `netlify/functions/` (`netlify-handler.js` y `cot-worker-background.js`), referenciando a los handlers en `server/`.
 
 ## Seguridad y Autenticación
 
@@ -113,6 +123,11 @@ npm run install-all
 | `ALERTA_SMTP_HOST`, `ALERTA_SMTP_PORT`, `ALERTA_SMTP_SECURE`, `ALERTA_SMTP_USER`, `ALERTA_SMTP_PASSWORD` | Configuración del servidor SMTP | `smtp-mail.outlook.com` |
 | `ALERTA_SMTP_TLS_MIN_VERSION`, `ALERTA_SMTP_TLS_MAX_VERSION`, `ALERTA_SMTP_TIMEOUT_MS` | Versión TLS (evita timeout de handshake STARTTLS) y timeout SMTP (ms) | `TLSv1.2`, `TLSv1.2`, `20000` |
 | `ALERTA_SMTP_NAME`, `ALERTA_EMAIL_REMITENTE`, `ALERTA_EMAIL_DESTINO`, `ALERTA_SMTP_SUBJECT` | Remitente, destinatarios (coma) y asunto | `admin@donyeyo.com.ar` |
+| `JOB_STORE_DRIVER`, `NETLIFY_BLOBS_COT_STORE` | Driver de estado (`memory`/`netlify-blobs`; vacío = auto) y nombre del store en Netlify Blobs | _(auto)_ / `cot-jobs` |
+| `INTERNAL_WORKER_SECRET` | Secreto compartido para autenticar llamadas a `/.netlify/functions/cot-worker-background` | _(64 chars hex)_ |
+| `NETLIFY_WORKER_BASE_URL`, `NETLIFY_WORKER_DISPATCH_TIMEOUT_MS` | URL base opcional y timeout de despacho (ms) de la Background Function | _(auto)_ / `15000` |
+| `COT_JOB_PROGRESS_PERSIST_MS`, `COT_JOB_CANCEL_POLL_MS`, `COT_JOB_RETENTION_MS` | Throttling de escritura de progreso, polling de cancelación en worker y retención en memoria (ms) | `1500`, `1500`, `7200000` |
+| `ARBA_PLAYWRIGHT_SERVERLESS`, `ARBA_CHROMIUM_PACK_URL`, `ARBA_BLOCK_NON_ESSENTIAL_ASSETS` | Chromium serverless (`@sparticuz/chromium-min`), URL del pack `.tar` y bloqueo de assets no esenciales | `false`, `.../v158.0.0-pack.x64.tar`, `false` (local) / `true` (Netlify) |
 
 #### Client (`client/.env`)
 
@@ -124,6 +139,7 @@ npm run install-all
 | `VITE_DEV_AUTH_BYPASS` | Solicita bypass local en modo `DEV` (validado en backend) | `false` |
 | `VITE_DEFAULT_COT_DAYS` | Días por defecto para el listado alternativo de viajes vigentes (1 a 5) | `5` |
 | `VITE_DEFAULT_DEPARTURE_OFFSET_HOURS` | Horas a sumar sobre la hora actual para presetear Fecha y Hora de Partida en Paso 2 | `3` |
+| `VITE_JOB_POLL_INTERVAL_MS` | Intervalo (ms) para consultar el estado del lote COT (recomendado `2500` en Netlify para ahorrar créditos) | `2500` |
 
 ### Ejecución
 
@@ -143,8 +159,13 @@ npm run client
 ```
 dy_finnegans_addons/
 ├── package.json
+├── netlify.toml
 ├── .gitignore
 ├── README.md
+├── netlify/
+│   └── functions/
+│       ├── netlify-handler.js           # Entrypoint API Express en Netlify
+│       └── cot-worker-background.js     # Background Function (15 min) para Playwright COT
 ├── client/                              # Frontend (React + Vite)
 │   └── src/
 │       ├── components/                  # Layout, Header, Drawer, Modal, Button, FormElements
@@ -152,10 +173,12 @@ dy_finnegans_addons/
 │       ├── pages/                       # Dashboard, Settings, cot/RegeneracionCOT
 │       └── services/                    # api.js (Axios + interceptor JWT)
 └── server/                              # Backend (Express)
+    ├── netlify-handler.js               # Adapter Lambda -> Express + connectLambda(Blobs)
+    ├── netlify-cot-worker.js            # Lógica autenticada del Background Worker COT
     ├── middleware/                      # authMiddleware (JWKS Microsoft + COT_AUTHORIZED_EMAILS)
     ├── controllers/                     # finnegansController, cotController, systemController
     ├── routes/                          # finnegans, cot, system
-    └── services/                        # finnegansService, arbaService, arbaPlaywrightService, mailerService
+    └── services/                        # finnegansService, arbaService, arbaPlaywrightService, jobStoreService, mailerService
 ```
 
 ## API Endpoints

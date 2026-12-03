@@ -1,4 +1,5 @@
-const { chromium } = require('playwright');
+const { chromium } = require('playwright-core');
+const chromiumMin = require('@sparticuz/chromium-min');
 const ArbaService = require('./arbaService');
 
 const DEFAULT_REGLAS_AGRUPAMIENTO_FAMILIAS = [
@@ -19,14 +20,23 @@ const DEFAULT_REGLAS_AGRUPAMIENTO_FAMILIAS = [
  */
 class ArbaPlaywrightService {
     constructor() {
-        this.supervisorMode = process.env.ARBA_PLAYWRIGHT_SUPERVISOR_MODE === 'true';
-        this.supervisorKeepOpen = process.env.ARBA_SUPERVISOR_KEEP_OPEN === 'true';
+        this.isServerless = process.env.NETLIFY === 'true' || process.env.ARBA_PLAYWRIGHT_SERVERLESS === 'true';
+        this.supervisorMode = this.isServerless ? false : (process.env.ARBA_PLAYWRIGHT_SUPERVISOR_MODE === 'true');
+        this.supervisorKeepOpen = this.isServerless ? false : (process.env.ARBA_SUPERVISOR_KEEP_OPEN === 'true');
         this.supervisorMaxItems = parseInt(process.env.ARBA_SUPERVISOR_MAX_ITEMS, 10) || 0;
         this.maxProductosTabla = parseInt(process.env.ARBA_MAX_PRODUCTOS_TABLA, 10) || 30;
         this.productoAgregarRetries = Math.max(1, parseInt(process.env.ARBA_PRODUCTO_AGREGAR_RETRIES, 10) || 2);
         this.agruparProductosExcedente = process.env.ARBA_AGRUPAR_PRODUCTOS_EXCEDENTE !== 'false';
         this.reglasAgrupamientoFamilias = this._parseReglasAgrupamientoFamilias(process.env.ARBA_AGRUPAMIENTO_FAMILIAS_JSON);
-        this.headless = this.supervisorMode ? false : (process.env.ARBA_PLAYWRIGHT_HEADLESS !== 'false');
+        this.headless = this.isServerless ? true : (this.supervisorMode ? false : (process.env.ARBA_PLAYWRIGHT_HEADLESS !== 'false'));
+        this.chromiumPackUrl = (
+            process.env.ARBA_CHROMIUM_PACK_URL ||
+            'https://github.com/Sparticuz/chromium/releases/download/v158.0.0/chromium-v158.0.0-pack.x64.tar'
+        ).trim();
+        const rawBlockAssets = String(process.env.ARBA_BLOCK_NON_ESSENTIAL_ASSETS || '').trim().toLowerCase();
+        this.blockNonEssentialAssets = rawBlockAssets !== ''
+            ? rawBlockAssets === 'true'
+            : this.isServerless;
         this.supervisorHoldOpenMs = parseInt(process.env.ARBA_SUPERVISOR_HOLD_OPEN_MS, 10) || 30000;
         this.finalConfirmEnabled = process.env.ARBA_FINAL_CONFIRM_ENABLED === 'true';
         this.docTipoComprobante = (process.env.ARBA_DOC_TIPO_COMPROBANTE || 'REMITO R').trim();
@@ -804,10 +814,25 @@ class ArbaPlaywrightService {
     }
 
     /**
-     * Inicia una instancia de Chromium en modo supervisor (visible) o segundo plano (headless)
-     * con parámetros regionales coherentes.
+     * Inicia una instancia de Chromium en entorno serverless (@sparticuz/chromium-min) o local
+     * (Modo Supervisor visible o Headless con canal Chrome), manteniendo parámetros regionales coherentes.
      */
     async _launchBrowser() {
+        if (this.isServerless) {
+            const executablePath = await chromiumMin.executablePath(this.chromiumPackUrl);
+            const args = Array.from(new Set([
+                ...(Array.isArray(chromiumMin.args) ? chromiumMin.args : []),
+                '--disable-blink-features=AutomationControlled',
+                `--lang=${this.locale}`
+            ]));
+
+            return chromium.launch({
+                executablePath,
+                headless: true,
+                args
+            });
+        }
+
         const launchArgs = [
             '--disable-blink-features=AutomationControlled',
             '--no-sandbox',
@@ -2283,6 +2308,17 @@ class ArbaPlaywrightService {
             this._checkCancelled(isCancelled);
 
             context = await browser.newContext(this._buildBrowserContextOptions(browser));
+            if (this.blockNonEssentialAssets) {
+                await context.route('**/*', (route) => {
+                    const req = route.request();
+                    const type = req.resourceType();
+                    const url = req.url();
+                    if (type === 'font' || type === 'media' || url.includes('msj.arba.gov.ar')) {
+                        return route.abort();
+                    }
+                    return route.continue();
+                });
+            }
             onBrowserStarted?.({ browser, context });
 
             let activePage = await context.newPage();

@@ -1,16 +1,67 @@
 const crypto = require('crypto');
+const axios = require('axios');
 const ArbaService = require('../services/arbaService');
 const ArbaPlaywrightService = require('../services/arbaPlaywrightService');
 const FinnegansService = require('../services/finnegansService');
 const MailerService = require('../services/mailerService');
+const jobStore = require('../services/jobStoreService');
 
 const arba = new ArbaService();
 const finnegans = new FinnegansService();
 
-const jobsStore = new Map();
-const jobControlStore = new Map();
-const JOB_RETENTION_MS = 2 * 60 * 60 * 1000; // 2 horas
 const JOB_LOG_MAX_LINES = parseInt(process.env.ARBA_JOB_LOG_MAX_LINES, 10) || 2000;
+
+/**
+ * Obtiene el secreto compartido para autenticar invocaciones internas al Background Worker.
+ */
+function getInternalWorkerSecret() {
+    return (process.env.INTERNAL_WORKER_SECRET || '').trim();
+}
+
+/**
+ * Resuelve la URL base del sitio Netlify actual para invocar /.netlify/functions/cot-worker-background.
+ */
+function _resolveWorkerBaseUrl(req) {
+    const explicit = (process.env.NETLIFY_WORKER_BASE_URL || '').trim();
+    if (explicit) return explicit.replace(/\/+$/, '');
+
+    const contextUrl = process.env.CONTEXT && process.env.CONTEXT !== 'production'
+        ? (process.env.DEPLOY_PRIME_URL || '').trim()
+        : '';
+    const netlifyUrl = (contextUrl || process.env.URL || process.env.DEPLOY_PRIME_URL || '').trim();
+    if (netlifyUrl) return netlifyUrl.replace(/\/+$/, '');
+
+    const proto = String(req?.headers?.['x-forwarded-proto'] || req?.protocol || 'https').split(',')[0].trim();
+    const host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').split(',')[0].trim();
+    if (host) return `${proto}://${host}`.replace(/\/+$/, '');
+
+    throw new Error('No se pudo determinar la URL base para despachar la Netlify Background Function.');
+}
+
+/**
+ * Despacha la ejecución asíncrona del lote hacia /.netlify/functions/cot-worker-background.
+ */
+async function _dispatchBackgroundWorker(req, workerPayload) {
+    const secret = getInternalWorkerSecret();
+    if (!secret) {
+        throw new Error('INTERNAL_WORKER_SECRET no está configurada en el entorno de Netlify.');
+    }
+
+    const baseUrl = _resolveWorkerBaseUrl(req);
+    const workerUrl = `${baseUrl}/.netlify/functions/cot-worker-background`;
+    const timeoutMs = parseInt(process.env.NETLIFY_WORKER_DISPATCH_TIMEOUT_MS, 10) || 15000;
+
+    const response = await axios.post(workerUrl, workerPayload, {
+        headers: {
+            'Content-Type': 'application/json',
+            'x-internal-worker-secret': secret
+        },
+        timeout: timeoutMs,
+        validateStatus: (status) => status >= 200 && status < 300
+    });
+
+    return response.status;
+}
 
 /**
  * Crea un recolector de logs en memoria por lote (sin acceso a disco, apto serverless/Netlify).
@@ -37,19 +88,6 @@ function _createMemoryLogger(timeZone = process.env.ARBA_TIMEZONE || 'America/Ar
     };
 
     return { lines, append, appendProgress };
-}
-
-/**
- * Limpia jobs antiguos finalizados para evitar crecimiento indefinido de memoria.
- */
-function _cleanupOldJobs() {
-    const now = Date.now();
-    for (const [id, job] of jobsStore.entries()) {
-        if (job.status !== 'running' && now - job.startedAtMs > JOB_RETENTION_MS) {
-            jobsStore.delete(id);
-            jobControlStore.delete(id);
-        }
-    }
 }
 
 /**
@@ -97,19 +135,68 @@ function _marcarRestantesComoOmitidos(job, startIndex) {
 }
 
 /**
- * Ejecuta el ciclo por cada remito en segundo plano y envía el email resumen al finalizar o cancelar.
+ * Ejecuta el ciclo por cada remito en segundo plano (local o Background Worker) y envía el email resumen al finalizar o cancelar.
  */
-async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, transporte, remitos, humanSimulation }) {
-    const job = jobsStore.get(jobId);
-    const control = jobControlStore.get(jobId);
-    if (!job || !control) return;
+async function ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, transporte, remitos, humanSimulation }) {
+    const job = await jobStore.getJob(jobId);
+    if (!job) {
+        console.error(`[COT Job ${jobId}] No se encontró el estado inicial del job para ejecutar.`);
+        return;
+    }
+
+    const control = jobStore.getOrCreateLocalControl(jobId);
+    const isPersistent = jobStore.isPersistent();
+    const progressPersistMs = parseInt(process.env.COT_JOB_PROGRESS_PERSIST_MS, 10) || 1500;
+    const cancelPollMs = parseInt(process.env.COT_JOB_CANCEL_POLL_MS, 10) || 1500;
+
+    let lastPersistedAt = 0;
+    let persistChain = Promise.resolve();
+    let cancelPollTimer = null;
+    let pollingCancel = false;
+
+    const persistJob = (force = false) => {
+        if (!isPersistent) return Promise.resolve();
+        const now = Date.now();
+        if (!force && now - lastPersistedAt < progressPersistMs) {
+            return Promise.resolve();
+        }
+        lastPersistedAt = now;
+        const snapshot = JSON.parse(JSON.stringify(job));
+        persistChain = persistChain
+            .then(() => jobStore.saveJob(jobId, snapshot))
+            .catch((err) => {
+                console.warn(`[COT Job ${jobId}] Error persistiendo estado en Netlify Blobs:`, err.message);
+            });
+        return persistChain;
+    };
 
     const total = remitos.length;
     const arbaPlaywright = new ArbaPlaywrightService();
     const logger = _createMemoryLogger();
     let arbaSession = null;
 
-    logger.append('info', `=== INICIO JOB ${jobId} ===`);
+    const syncCancelSignal = async () => {
+        if (pollingCancel || control.cancelled) return;
+        pollingCancel = true;
+        try {
+            const sig = await jobStore.getCancelSignal(jobId);
+            if (sig?.cancelled && !control.cancelled) {
+                control.cancelled = true;
+                control.cancelRequestedAt = sig.cancelRequestedAt || new Date().toISOString();
+                control.cancelledAtStep = sig.cancelledAtStep || job.currentStepDescription;
+                control.cancelledBy = sig.cancelledBy || 'usuario';
+                logger.append('warn', `Señal de cancelación recibida (${control.cancelledBy}) en "${control.cancelledAtStep}". Cerrando navegador...`);
+                if (control.activeContext) control.activeContext.close().catch(() => {});
+                if (control.activeBrowser) control.activeBrowser.close().catch(() => {});
+            }
+        } catch (sigErr) {
+            console.warn(`[COT Job ${jobId}] Error verificando señal de cancelación:`, sigErr.message);
+        } finally {
+            pollingCancel = false;
+        }
+    };
+
+    logger.append('info', `=== INICIO JOB ${jobId} (driver=${jobStore.getDriver()}, serverless=${arbaPlaywright.isServerless}) ===`);
     logger.append('info', `Operador: ${usuarioEjecutor?.name || '-'} (${usuarioEjecutor?.email || '-'})`);
     logger.append('info', `Hoja de Ruta: ${hojaRuta?.DOCNROINTERNO || hojaRuta?.docNroInternal || '-'} | Viaje: ${hojaRuta?.VIAJE || '-'}`);
     logger.append('info', `Transporte: ${transporte?.razonSocialTransportista || '-'} (CUIT: ${transporte?.cuitTransportista || '-'}) | Patente: ${transporte?.patente || '-'} | Acoplado: ${transporte?.patenteAcoplado || 'N/A'} | Salida: ${transporte?.fechaPartida || '-'} ${transporte?.horaPartida || '-'}`);
@@ -117,10 +204,16 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
     logger.append('info', `Config ARBA: mode=${arbaPlaywright.cotMode} supervisor=${arbaPlaywright.supervisorMode} finalConfirm=${arbaPlaywright.finalConfirmEnabled} maxTabla=${arbaPlaywright.maxProductosTabla} agruparExcedente=${arbaPlaywright.agruparProductosExcedente}`);
 
     try {
-        if (arbaPlaywright.cotMode !== 'HTTP_TXT') {
+        if (isPersistent) {
+            await syncCancelSignal();
+            cancelPollTimer = setInterval(syncCancelSignal, cancelPollMs);
+        }
+
+        if (!control.cancelled && arbaPlaywright.cotMode !== 'HTTP_TXT') {
             job.percent = 4;
             job.currentStepDescription = 'Iniciando navegador y autenticando sesión única en ARBA...';
             logger.appendProgress(job.currentStepDescription);
+            await persistJob(true);
             arbaSession = await arbaPlaywright.iniciarSesionArba({
                 humanSimulation,
                 isCancelled: () => control.cancelled,
@@ -135,6 +228,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                     job.percent = Math.max(job.percent, pct);
                     job.currentStepDescription = stepMsg;
                     logger.appendProgress(stepMsg);
+                    persistJob(false);
                 }
             });
         }
@@ -142,6 +236,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
         for (let i = 0; i < total; i++) {
             if (control.cancelled) {
                 _marcarRestantesComoOmitidos(job, i);
+                await persistJob(true);
                 break;
             }
 
@@ -159,6 +254,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
             job.percent = Math.max(job.percent, Math.round(basePct + spanPct * 0.08));
             job.currentStepDescription = `Remito ${i + 1} de ${total} (${remitoLabel}): Consultando cabecera y detalle de productos en Finnegans...`;
             logger.appendProgress(job.currentStepDescription);
+            await persistJob(true);
 
             try {
                 const detalleRaw = await finnegans.getDetalleRemitoCOT(remito.id);
@@ -173,6 +269,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                         error: `Cancelado por el usuario en: ${control.cancelledAtStep || job.currentStepDescription}`
                     };
                     _marcarRestantesComoOmitidos(job, i + 1);
+                    await persistJob(true);
                     break;
                 }
 
@@ -214,6 +311,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                             job.percent = Math.min(90, Math.round(basePct + spanPct * (0.1 + 0.9 * normalizedSub)));
                             job.currentStepDescription = `Remito ${i + 1} de ${total} (${remitoLabel}): ${stepMsg}`;
                             logger.appendProgress(job.currentStepDescription);
+                            persistJob(false);
                         }
                     });
                 } else {
@@ -245,6 +343,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                             job.percent = Math.min(90, Math.round(basePct + spanPct * (0.1 + 0.9 * normalizedSub)));
                             job.currentStepDescription = `Remito ${i + 1} de ${total} (${remitoLabel}): ${stepMsg}`;
                             logger.appendProgress(job.currentStepDescription);
+                            persistJob(false);
                         }
                     });
                 }
@@ -267,6 +366,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                         archivo: resPlaywright.archivo
                     };
                     _marcarRestantesComoOmitidos(job, i + 1);
+                    await persistJob(true);
                     break;
                 }
 
@@ -307,6 +407,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                         error: `Cancelado por el usuario en: ${punto}`
                     };
                     _marcarRestantesComoOmitidos(job, i + 1);
+                    await persistJob(true);
                     break;
                 }
 
@@ -323,6 +424,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
             }
 
             job.percent = Math.round(((i + 1) / total) * 90);
+            await persistJob(true);
         }
 
         const wasCancelled = control.cancelled;
@@ -331,6 +433,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
         if (arbaSession) {
             if (!wasCancelled) {
                 job.currentStepDescription = 'Cerrando sesión en ARBA...';
+                await persistJob(true);
             }
             await arbaPlaywright.cerrarSesionArba(arbaSession, {
                 humanSimulation,
@@ -347,6 +450,7 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
         job.currentStepDescription = wasCancelled
             ? 'Proceso cancelado. Generando y enviando resumen por email...'
             : 'Generando resumen y enviando notificación por email...';
+        await persistJob(true);
 
         logger.append('info', `=== FIN LOTE ${jobId} (cancelado=${wasCancelled}, duración=${((Date.now() - job.startedAtMs) / 1000).toFixed(1)}s) ===`);
 
@@ -395,13 +499,19 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                 ? `Proceso finalizado. Resumen enviado por email a ${emailSummary.recipients.join(', ')}.`
                 : `Proceso finalizado. No se pudo enviar el email de resumen (${emailSummary.error || 'SMTP no configurado'}).`;
         }
+        await persistJob(true);
     } catch (fatalErr) {
         console.error(`[COT Job ${jobId}] Error general controlado:`, fatalErr.message);
         job.status = 'error';
         job.error = fatalErr.message;
         job.finishedAt = new Date().toISOString();
         job.currentStepDescription = `Proceso interrumpido: ${fatalErr.message}`;
+        await persistJob(true);
     } finally {
+        if (cancelPollTimer) {
+            clearInterval(cancelPollTimer);
+            cancelPollTimer = null;
+        }
         if (arbaSession) {
             await arbaPlaywright.cerrarSesionArba(arbaSession, {
                 humanSimulation,
@@ -410,18 +520,18 @@ async function _ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, tran
                 onLog: logger?.append
             }).catch(() => {});
         }
-        control.activeContext = null;
-        control.activeBrowser = null;
+        await persistChain;
+        jobStore.clearLocalControl(jobId);
     }
 }
 
 /**
- * Inicia un proceso cíclico de regeneración COT en segundo plano (Playwright + email).
+ * Inicia un proceso cíclico de regeneración COT en segundo plano (local o Netlify Background Function).
  * POST /api/cot/regenerar-lote
  */
 const iniciarRegeneracionLote = async (req, res) => {
     try {
-        _cleanupOldJobs();
+        jobStore.cleanupOldJobs();
 
         const { hojaRuta = {}, transporte = {}, remitos = [], humanSimulation } = req.body || {};
 
@@ -475,24 +585,37 @@ const iniciarRegeneracionLote = async (req, res) => {
             error: null
         };
 
-        jobsStore.set(jobId, initialJob);
-        jobControlStore.set(jobId, {
-            cancelled: false,
-            cancelRequestedAt: null,
-            cancelledAtStep: null,
-            cancelledBy: null,
-            activeBrowser: null,
-            activeContext: null
-        });
+        await jobStore.createJob(jobId, initialJob);
 
-        setImmediate(() => {
-            _ejecutarJobRegeneracion(jobId, req.user, {
-                hojaRuta,
-                transporte: initialJob.transporte,
-                remitos,
-                humanSimulation
+        if (jobStore.isServerlessRuntime()) {
+            try {
+                await _dispatchBackgroundWorker(req, {
+                    jobId,
+                    usuarioEjecutor: req.user,
+                    hojaRuta,
+                    transporte: initialJob.transporte,
+                    remitos,
+                    humanSimulation
+                });
+            } catch (dispatchErr) {
+                console.error(`[COT Job ${jobId}] Error despachando Background Function:`, dispatchErr.message);
+                initialJob.status = 'error';
+                initialJob.error = `No se pudo iniciar el worker en segundo plano: ${dispatchErr.message}`;
+                initialJob.finishedAt = new Date().toISOString();
+                initialJob.currentStepDescription = initialJob.error;
+                await jobStore.saveJob(jobId, initialJob);
+                return res.status(500).json({ error: initialJob.error });
+            }
+        } else {
+            setImmediate(() => {
+                ejecutarJobRegeneracion(jobId, req.user, {
+                    hojaRuta,
+                    transporte: initialJob.transporte,
+                    remitos,
+                    humanSimulation
+                });
             });
-        });
+        }
 
         res.status(202).json({
             jobId,
@@ -510,74 +633,93 @@ const iniciarRegeneracionLote = async (req, res) => {
  * POST /api/cot/regenerar-lote/:jobId/cancelar
  */
 const cancelarRegeneracionLote = async (req, res) => {
-    const { jobId } = req.params;
-    const job = jobsStore.get(jobId);
-    const control = jobControlStore.get(jobId);
+    try {
+        const { jobId } = req.params;
+        const job = await jobStore.getJob(jobId);
 
-    if (!job || !control) {
-        return res.status(404).json({ error: 'Proceso de regeneración no encontrado o expirado.' });
-    }
+        if (!job) {
+            return res.status(404).json({ error: 'Proceso de regeneración no encontrado o expirado.' });
+        }
 
-    if (job.status !== 'running') {
-        return res.json({
+        if (job.status !== 'running') {
+            return res.json({
+                jobId,
+                status: job.status,
+                alreadyFinished: true,
+                message: 'El proceso ya había finalizado.'
+            });
+        }
+
+        const control = jobStore.getOrCreateLocalControl(jobId);
+        const existingSig = await jobStore.getCancelSignal(jobId);
+        let cancelledAtStep = control.cancelledAtStep || existingSig?.cancelledAtStep;
+
+        if (!control.cancelled && !existingSig?.cancelled) {
+            const cancelMeta = {
+                cancelled: true,
+                cancelRequestedAt: new Date().toISOString(),
+                cancelledAtStep: job.currentStepDescription,
+                cancelledBy: req.user?.email || 'usuario'
+            };
+            cancelledAtStep = cancelMeta.cancelledAtStep;
+            await jobStore.setCancelSignal(jobId, cancelMeta);
+
+            job.currentStepDescription = `Cancelando proceso inmediatamente (detenido en: ${cancelMeta.cancelledAtStep})...`;
+            await jobStore.saveJob(jobId, job);
+
+            console.warn(`[COT Job ${jobId}] Cancelación solicitada por ${cancelMeta.cancelledBy} en: ${cancelMeta.cancelledAtStep}`);
+
+            if (control.activeContext) {
+                control.activeContext.close().catch(() => {});
+            }
+            if (control.activeBrowser) {
+                control.activeBrowser.close().catch(() => {});
+            }
+        }
+
+        res.json({
             jobId,
-            status: job.status,
-            alreadyFinished: true,
-            message: 'El proceso ya había finalizado.'
+            cancelling: true,
+            cancelledAtStep
         });
+    } catch (error) {
+        console.error('[COT] Error solicitando cancelación:', error.message);
+        res.status(500).json({ error: 'No se pudo registrar la cancelación del proceso.' });
     }
-
-    if (!control.cancelled) {
-        control.cancelled = true;
-        control.cancelRequestedAt = new Date().toISOString();
-        control.cancelledAtStep = job.currentStepDescription;
-        control.cancelledBy = req.user?.email || 'usuario';
-        job.currentStepDescription = `Cancelando proceso inmediatamente (detenido en: ${control.cancelledAtStep})...`;
-
-        console.warn(`[COT Job ${jobId}] Cancelación solicitada por ${control.cancelledBy} en: ${control.cancelledAtStep}`);
-
-        if (control.activeContext) {
-            control.activeContext.close().catch(() => {});
-        }
-        if (control.activeBrowser) {
-            control.activeBrowser.close().catch(() => {});
-        }
-    }
-
-    res.json({
-        jobId,
-        cancelling: true,
-        cancelledAtStep: control.cancelledAtStep
-    });
 };
 
 /**
  * Devuelve el progreso y resultados acumulados de un lote en ejecución, finalizado o cancelado.
  * GET /api/cot/regenerar-lote/:jobId
  */
-const obtenerEstadoLote = (req, res) => {
-    const { jobId } = req.params;
-    const job = jobsStore.get(jobId);
+const obtenerEstadoLote = async (req, res) => {
+    try {
+        const { jobId } = req.params;
+        const job = await jobStore.getJob(jobId);
 
-    if (!job) {
-        return res.status(404).json({ error: 'Proceso de regeneración no encontrado o expirado.' });
+        if (!job) {
+            return res.status(404).json({ error: 'Proceso de regeneración no encontrado o expirado.' });
+        }
+
+        res.json({
+            jobId: job.jobId,
+            status: job.status,
+            percent: job.percent,
+            currentStepDescription: job.currentStepDescription,
+            currentRemitoIndex: job.currentRemitoIndex,
+            totalRemitos: job.totalRemitos,
+            startedAt: job.startedAt,
+            finishedAt: job.finishedAt,
+            cancelled: !!job.cancelled,
+            cancelledAtStep: job.cancelledAtStep || null,
+            results: job.results,
+            emailSummary: job.emailSummary,
+            error: job.error
+        });
+    } catch (error) {
+        console.error('[COT] Error consultando estado de lote:', error.message);
+        res.status(500).json({ error: 'No se pudo consultar el progreso del proceso.' });
     }
-
-    res.json({
-        jobId: job.jobId,
-        status: job.status,
-        percent: job.percent,
-        currentStepDescription: job.currentStepDescription,
-        currentRemitoIndex: job.currentRemitoIndex,
-        totalRemitos: job.totalRemitos,
-        startedAt: job.startedAt,
-        finishedAt: job.finishedAt,
-        cancelled: !!job.cancelled,
-        cancelledAtStep: job.cancelledAtStep || null,
-        results: job.results,
-        emailSummary: job.emailSummary,
-        error: job.error
-    });
 };
 
 /**
@@ -647,5 +789,7 @@ module.exports = {
     cancelarRegeneracionLote,
     obtenerEstadoLote,
     regenerarCOT,
-    previewCOT
+    previewCOT,
+    ejecutarJobRegeneracion,
+    getInternalWorkerSecret
 };
