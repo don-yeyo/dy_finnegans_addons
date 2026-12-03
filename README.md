@@ -35,7 +35,7 @@ La aplicación utiliza una **arquitectura dual automática**:
   - `POST /api/cot/regenerar-lote` registra el estado inicial del lote en **Netlify Blobs** (`@netlify/blobs`, con consistencia fuerte) y despacha la Background Function **`/.netlify/functions/cot-worker-background`** (hasta 15 minutos de ejecución continua), autenticada internamente mediante `INTERNAL_WORKER_SECRET` (`x-internal-worker-secret`).
   - El worker actualiza el progreso de forma throttled en `job:<jobId>` y consulta periódicamente `cancel:<jobId>` (clave separada para evitar condiciones de carrera si el usuario presiona **Cancelar Proceso**).
   - `ArbaPlaywrightService` cambia automáticamente a **`@sparticuz/chromium-min`** (`ARBA_CHROMIUM_PACK_URL`), fuerza `headless: true` y bloquea fuentes, media y widget de chat (`msj.arba.gov.ar`) para mantener bajo el consumo de memoria RAM.
-  - Los entrypoints viven en `server/functions/` (`netlify-handler.mjs` y `cot-worker-background.mjs`) usando **Netlify Functions v2** (`export default` con Web `Request`/`Response`), lo que elimina el límite legado de 4 KB de variables de entorno de AWS Lambda, comparte `server/node_modules/` de forma nativa en Netlify e integra `@netlify/blobs`.
+  - Los entrypoints viven en `server/functions/` (`netlify-handler.js` y `cot-worker-background.js`) usando **Netlify Functions v2** (`export default` con Web `Request`/`Response` y salida CJS para trazado NFT), lo que elimina el límite legado de 4 KB de variables de entorno de AWS Lambda, empaqueta `node_modules` correctamente vía `@vercel/nft` e integra `@netlify/blobs`.
 
 ## Seguridad y Autenticación
 
@@ -171,8 +171,8 @@ dy_finnegans_addons/
 │       └── services/                    # api.js (Axios + interceptor JWT)
 └── server/                              # Backend (Express)
     ├── functions/
-    │   ├── netlify-handler.mjs          # Entrypoint Functions v2 API Express (comparte server/node_modules)
-    │   └── cot-worker-background.mjs    # Background Function v2 (15 min) para Playwright COT
+    │   ├── netlify-handler.js           # Entrypoint Functions v2 API Express (comparte server/node_modules)
+    │   └── cot-worker-background.js     # Background Function v2 (15 min) para Playwright COT
     ├── netlify-handler.js               # Adapter Web Request/Response + Lambda -> Express
     ├── netlify-cot-worker.js            # Lógica autenticada del Background Worker COT
     ├── middleware/                      # authMiddleware (JWKS Microsoft + COT_AUTHORIZED_EMAILS)
