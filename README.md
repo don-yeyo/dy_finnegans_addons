@@ -4,7 +4,7 @@ Sistema web interno (**Don Yeyo Tools** en escritorio y **Tools** en vista móvi
 
 ## Stack Tecnológico
 
-- **Frontend**: React 19 + Vite (Montserrat, CSS Variables, Glassmorphism, Dark/Light mode, MSAL Microsoft 365)
+- **Frontend**: React 19 + Vite (PWA instalable con `vite-plugin-pwa`, Montserrat, CSS Variables, Glassmorphism, Dark/Light mode, MSAL Microsoft 365)
 - **Backend**: Node.js + Express 5 (soporte dual: servidor local + Netlify Functions & Background Functions)
 - **Integraciones**: Finnegans ERP API (OAuth2), Finnegans GO PDF (con fallback PDF local vía PDFKit), ARBA COT (`playwright-core` local con Chrome o serverless en Netlify mediante `@sparticuz/chromium-min` + `@netlify/blobs`), Email SMTP (Nodemailer)
 
@@ -140,6 +140,7 @@ npm run install-all
 | `VITE_DEFAULT_COT_DAYS` | Días por defecto para el listado alternativo de viajes vigentes (1 a 5) | `5` |
 | `VITE_DEFAULT_DEPARTURE_OFFSET_HOURS` | Horas a sumar sobre la hora actual para presetear Fecha y Hora de Partida en Paso 2 | `3` |
 | `VITE_JOB_POLL_INTERVAL_MS` | Intervalo (ms) para consultar el estado del lote COT (recomendado `2500` en Netlify para ahorrar créditos) | `2500` |
+| `VITE_PWA_NAME`, `VITE_PWA_SHORT_NAME`, `VITE_PWA_DESCRIPTION` | Nombre completo, nombre corto y descripción del manifiesto PWA (`manifest.webmanifest`) | `Don Yeyo Tools`, `Tools` |
 
 ### Ejecución
 
