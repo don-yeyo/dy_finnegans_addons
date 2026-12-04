@@ -41,8 +41,42 @@ app.use(cors());
 app.use(morgan('dev'));
 
 // Límite de carga útil HTTP de 2MB
+const MAX_SERVERLESS_BODY_BYTES = 2 * 1024 * 1024;
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+// Express 5 (body-parser v2) omite el parseo cuando serverless-http entrega req.complete=true y req.body como Buffer
+app.use((req, res, next) => {
+    if (!Buffer.isBuffer(req.body)) {
+        return next();
+    }
+
+    if (req.body.length > MAX_SERVERLESS_BODY_BYTES) {
+        return res.status(413).json({ error: 'El cuerpo de la solicitud excede el límite permitido de 2 MB.' });
+    }
+
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    const rawText = req.body.toString('utf8');
+
+    if (contentType.includes('application/json')) {
+        if (!rawText.trim()) {
+            req.body = {};
+            return next();
+        }
+        try {
+            req.body = JSON.parse(rawText);
+            return next();
+        } catch (_) {
+            return res.status(400).json({ error: 'Cuerpo JSON inválido.' });
+        }
+    }
+
+    if (contentType.includes('application/x-www-form-urlencoded')) {
+        req.body = Object.fromEntries(new URLSearchParams(rawText));
+    }
+
+    return next();
+});
 
 // Aplicar rate-limit a todas las rutas de la API
 app.use('/api', limiter);
