@@ -2,6 +2,8 @@
 
 Sistema web interno (**Don Yeyo Tools** en escritorio y **Tools** en vista móvil, con diseño adaptable, sin footer y tokens de contraste en modo claro/oscuro) que integra consultas al ERP Finnegans con servicios externos (ARBA, ARCA) y notificaciones corporativas.
 
+> **Documentación funcional:** Ver el paso a paso completo para usuarios finales en [manual_de_usuario_cot.md](./manual_de_usuario_cot.md).
+
 ## Stack Tecnológico
 
 - **Frontend**: React 19 + Vite (PWA instalable con `vite-plugin-pwa`, Montserrat, CSS Variables, Glassmorphism, Dark/Light mode, MSAL Microsoft 365)
