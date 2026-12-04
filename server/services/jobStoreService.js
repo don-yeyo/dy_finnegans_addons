@@ -16,6 +16,7 @@ function isServerlessRuntime() {
     return (
         process.env.NETLIFY === 'true' ||
         Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME) ||
+        typeof globalThis.Netlify !== 'undefined' ||
         explicitDriver === 'netlify-blobs'
     );
 }
@@ -28,7 +29,11 @@ function getDriver() {
     if (explicitDriver === 'memory') return 'memory';
     if (explicitDriver === 'netlify-blobs') return 'netlify-blobs';
 
-    if (process.env.NETLIFY === 'true' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME)) {
+    if (
+        process.env.NETLIFY === 'true' ||
+        Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME) ||
+        typeof globalThis.Netlify !== 'undefined'
+    ) {
         return 'netlify-blobs';
     }
     return 'memory';

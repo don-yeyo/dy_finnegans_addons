@@ -1343,6 +1343,16 @@ const RegeneracionCOT = () => {
                     {/* Al finalizar o cancelar: resumen compacto (sin grilla de remitos) + estado del email */}
                     {!isJobRunning && (
                         <>
+                            {jobState.status === 'error' && jobState.error && (
+                                <div className="error-banner" style={{ marginTop: 0, marginBottom: '20px' }}>
+                                    <AlertCircle size={20} style={{ flexShrink: 0 }} />
+                                    <div>
+                                        <strong>Error en la ejecución</strong>
+                                        <div style={{ marginTop: '4px' }}>{jobState.error}</div>
+                                    </div>
+                                </div>
+                            )}
+
                             {isJobCancelled && jobState.cancelledAtStep && (
                                 <div className="info-banner-warning" style={{ marginTop: 0, marginBottom: '20px' }}>
                                     <XCircle size={20} style={{ flexShrink: 0, marginTop: '2px' }} />

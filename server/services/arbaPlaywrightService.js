@@ -1,5 +1,6 @@
 const { chromium } = require('playwright-core');
-const chromiumMin = require('@sparticuz/chromium-min');
+const chromiumMinModule = require('@sparticuz/chromium-min');
+const chromiumMin = chromiumMinModule?.default || chromiumMinModule;
 const ArbaService = require('./arbaService');
 
 const DEFAULT_REGLAS_AGRUPAMIENTO_FAMILIAS = [
@@ -20,7 +21,12 @@ const DEFAULT_REGLAS_AGRUPAMIENTO_FAMILIAS = [
  */
 class ArbaPlaywrightService {
     constructor() {
-        this.isServerless = process.env.NETLIFY === 'true' || process.env.ARBA_PLAYWRIGHT_SERVERLESS === 'true';
+        this.isServerless = (
+            process.env.NETLIFY === 'true' ||
+            Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME) ||
+            typeof globalThis.Netlify !== 'undefined' ||
+            process.env.ARBA_PLAYWRIGHT_SERVERLESS === 'true'
+        );
         this.supervisorMode = this.isServerless ? false : (process.env.ARBA_PLAYWRIGHT_SUPERVISOR_MODE === 'true');
         this.supervisorKeepOpen = this.isServerless ? false : (process.env.ARBA_SUPERVISOR_KEEP_OPEN === 'true');
         this.supervisorMaxItems = parseInt(process.env.ARBA_SUPERVISOR_MAX_ITEMS, 10) || 0;
@@ -819,6 +825,9 @@ class ArbaPlaywrightService {
      */
     async _launchBrowser() {
         if (this.isServerless) {
+            if (typeof chromiumMin?.executablePath !== 'function') {
+                throw new Error('No se encontró executablePath() en @sparticuz/chromium-min para entorno serverless.');
+            }
             const executablePath = await chromiumMin.executablePath(this.chromiumPackUrl);
             const args = Array.from(new Set([
                 ...(Array.isArray(chromiumMin.args) ? chromiumMin.args : []),

@@ -52,6 +52,10 @@ async function handleWebRequest(req, context = {}) {
     req.headers.forEach((value, key) => {
         headers[key.toLowerCase()] = value;
     });
+    if (!headers.host && url.host) headers.host = url.host;
+    if (!headers['x-forwarded-proto'] && url.protocol) {
+        headers['x-forwarded-proto'] = url.protocol.replace(/:$/, '');
+    }
 
     const multiValueQueryStringParameters = {};
     for (const [key, value] of url.searchParams.entries()) {

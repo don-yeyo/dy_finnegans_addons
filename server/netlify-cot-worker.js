@@ -14,6 +14,7 @@ try {
 }
 
 const { connectLambda } = require('@netlify/blobs');
+const jobStore = require('./services/jobStoreService');
 const { ejecutarJobRegeneracion, getInternalWorkerSecret } = require('./controllers/cotController');
 
 /**
@@ -62,38 +63,58 @@ function _getHeaderIgnoreCase(headers = {}, targetName) {
  * Ejecuta el background worker autenticado y retorna { statusCode, payload }.
  */
 async function _processWorkerInvocation({ method, providedSecret, parsePayload }) {
-    if (String(method || 'POST').toUpperCase() !== 'POST') {
+    const normMethod = String(method || 'POST').toUpperCase();
+    console.log(`[Netlify COT Worker] Invocación recibida (method=${normMethod}, hasSecret=${Boolean(providedSecret)}, driver=${jobStore.getDriver()})`);
+
+    if (normMethod !== 'POST') {
+        console.warn(`[Netlify COT Worker] Método rechazado: ${normMethod}`);
         return { statusCode: 405, payload: { error: 'Method Not Allowed' } };
     }
 
     const expectedSecret = getInternalWorkerSecret();
     if (!_isValidSecret(providedSecret, expectedSecret)) {
+        console.warn(`[Netlify COT Worker] Autenticación rechazada (expectedConfigured=${Boolean(expectedSecret)}, providedLen=${String(providedSecret || '').length})`);
         return { statusCode: 401, payload: { error: 'Unauthorized' } };
     }
 
     let payload;
     try {
         payload = await parsePayload();
-    } catch (_) {
+    } catch (parseErr) {
+        console.warn('[Netlify COT Worker] Error parseando payload JSON:', parseErr.message);
         return { statusCode: 400, payload: { error: 'Payload JSON inválido.' } };
     }
 
     const { jobId, usuarioEjecutor, hojaRuta, transporte, remitos, humanSimulation } = payload || {};
     if (!jobId || !Array.isArray(remitos) || remitos.length === 0) {
+        console.warn('[Netlify COT Worker] Payload incompleto: faltan jobId o remitos.');
         return { statusCode: 400, payload: { error: 'Parámetros jobId y remitos son obligatorios.' } };
     }
 
     try {
+        console.log(`[Netlify COT Worker] Iniciando ejecución job ${jobId} (${remitos.length} remito(s))...`);
         await ejecutarJobRegeneracion(jobId, usuarioEjecutor, {
             hojaRuta,
             transporte,
             remitos,
             humanSimulation
         });
-
+        console.log(`[Netlify COT Worker] Ejecución finalizada job ${jobId}.`);
         return { statusCode: 200, payload: { ok: true, jobId } };
     } catch (err) {
         console.error(`[Netlify COT Worker] Error fatal ejecutando job ${jobId}:`, err);
+        try {
+            const existing = await jobStore.getJob(jobId);
+            if (existing && existing.status === 'running') {
+                existing.status = 'error';
+                existing.error = err.message || 'Error interno en worker COT.';
+                existing.finishedAt = new Date().toISOString();
+                existing.currentStepDescription = `Error interno en worker: ${existing.error}`;
+                await jobStore.saveJob(jobId, existing);
+            }
+        } catch (persistErr) {
+            console.error(`[Netlify COT Worker] No se pudo registrar error fatal del job ${jobId} en jobStore:`, persistErr.message);
+        }
         return { statusCode: 500, payload: { error: err.message || 'Error interno en worker COT.' } };
     }
 }
@@ -107,7 +128,10 @@ async function handleWebRequest(req, context = {}) {
     const result = await _processWorkerInvocation({
         method: req.method,
         providedSecret: req.headers.get('x-internal-worker-secret') || '',
-        parsePayload: () => req.json()
+        parsePayload: async () => {
+            const raw = await req.text();
+            return raw ? JSON.parse(raw) : {};
+        }
     });
 
     return new Response(JSON.stringify(result.payload), {

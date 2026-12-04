@@ -50,6 +50,7 @@ async function _dispatchBackgroundWorker(req, workerPayload) {
     const workerUrl = `${baseUrl}/.netlify/functions/cot-worker-background`;
     const timeoutMs = parseInt(process.env.NETLIFY_WORKER_DISPATCH_TIMEOUT_MS, 10) || 15000;
 
+    console.log(`[COT Job ${workerPayload?.jobId || '-'}] Despachando Background Worker hacia ${workerUrl}...`);
     const response = await axios.post(workerUrl, workerPayload, {
         headers: {
             'Content-Type': 'application/json',
@@ -59,6 +60,7 @@ async function _dispatchBackgroundWorker(req, workerPayload) {
         validateStatus: (status) => status >= 200 && status < 300
     });
 
+    console.log(`[COT Job ${workerPayload?.jobId || '-'}] Background Worker aceptado (HTTP ${response.status}).`);
     return response.status;
 }
 
@@ -134,27 +136,68 @@ function _marcarRestantesComoOmitidos(job, startIndex) {
 }
 
 /**
+ * Construye una estructura inicial de job (usada al crear el lote o como respaldo en el worker).
+ */
+function _buildInitialJob(jobId, { hojaRuta = {}, transporte = {}, remitos = [] }) {
+    const now = Date.now();
+    return {
+        jobId,
+        status: 'running',
+        percent: 0,
+        currentStepDescription: 'Preparando ejecución en segundo plano...',
+        currentRemitoIndex: 0,
+        totalRemitos: remitos.length,
+        startedAt: new Date(now).toISOString(),
+        startedAtMs: now,
+        finishedAt: null,
+        cancelled: false,
+        cancelledAtStep: null,
+        hojaRuta,
+        transporte: {
+            ...transporte,
+            cuitTransportista: String(transporte.cuitTransportista || '').replace(/\D/g, ''),
+            patente: String(transporte.patente || '').toUpperCase().trim(),
+            patenteAcoplado: String(transporte.patenteAcoplado || '').toUpperCase().trim()
+        },
+        results: remitos.map(r => ({
+            remitoId: r.id,
+            comprobante: r.comprobante || r.docNroInt || String(r.id),
+            docNroInt: r.docNroInt || '',
+            cliente: r.cliente || '',
+            importeTotal: r.importeTotal ?? null,
+            cantidadProductos: r.cantidadItems ?? null,
+            pending: true,
+            status: 'pending',
+            success: false,
+            nroCOT: null,
+            error: null
+        })),
+        emailSummary: { sent: false, recipients: [], error: null },
+        error: null
+    };
+}
+
+/**
  * Ejecuta el ciclo por cada remito en segundo plano (local o Background Worker) y envía el email resumen al finalizar o cancelar.
  */
 async function ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, transporte, remitos, humanSimulation }) {
-    const job = await jobStore.getJob(jobId);
-    if (!job) {
-        console.error(`[COT Job ${jobId}] No se encontró el estado inicial del job para ejecutar.`);
-        return;
-    }
-
-    const control = jobStore.getOrCreateLocalControl(jobId);
     const isPersistent = jobStore.isPersistent();
     const progressPersistMs = parseInt(process.env.COT_JOB_PROGRESS_PERSIST_MS, 10) || 1500;
     const cancelPollMs = parseInt(process.env.COT_JOB_CANCEL_POLL_MS, 10) || 1500;
+    const total = Array.isArray(remitos) ? remitos.length : 0;
 
+    let job = null;
+    let control = jobStore.getOrCreateLocalControl(jobId);
     let lastPersistedAt = 0;
     let persistChain = Promise.resolve();
     let cancelPollTimer = null;
     let pollingCancel = false;
+    let arbaSession = null;
+    let arbaPlaywright = null;
+    let logger = null;
 
     const persistJob = (force = false) => {
-        if (!isPersistent) return Promise.resolve();
+        if (!isPersistent || !job) return Promise.resolve();
         const now = Date.now();
         if (!force && now - lastPersistedAt < progressPersistMs) {
             return Promise.resolve();
@@ -169,14 +212,8 @@ async function ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, trans
         return persistChain;
     };
 
-    const total = remitos.length;
-    const ArbaPlaywrightService = require('../services/arbaPlaywrightService');
-    const arbaPlaywright = new ArbaPlaywrightService();
-    const logger = _createMemoryLogger();
-    let arbaSession = null;
-
     const syncCancelSignal = async () => {
-        if (pollingCancel || control.cancelled) return;
+        if (pollingCancel || control.cancelled || !job) return;
         pollingCancel = true;
         try {
             const sig = await jobStore.getCancelSignal(jobId);
@@ -185,7 +222,7 @@ async function ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, trans
                 control.cancelRequestedAt = sig.cancelRequestedAt || new Date().toISOString();
                 control.cancelledAtStep = sig.cancelledAtStep || job.currentStepDescription;
                 control.cancelledBy = sig.cancelledBy || 'usuario';
-                logger.append('warn', `Señal de cancelación recibida (${control.cancelledBy}) en "${control.cancelledAtStep}". Cerrando navegador...`);
+                logger?.append('warn', `Señal de cancelación recibida (${control.cancelledBy}) en "${control.cancelledAtStep}". Cerrando navegador...`);
                 if (control.activeContext) control.activeContext.close().catch(() => {});
                 if (control.activeBrowser) control.activeBrowser.close().catch(() => {});
             }
@@ -196,14 +233,28 @@ async function ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, trans
         }
     };
 
-    logger.append('info', `=== INICIO JOB ${jobId} (driver=${jobStore.getDriver()}, serverless=${arbaPlaywright.isServerless}) ===`);
-    logger.append('info', `Operador: ${usuarioEjecutor?.name || '-'} (${usuarioEjecutor?.email || '-'})`);
-    logger.append('info', `Hoja de Ruta: ${hojaRuta?.DOCNROINTERNO || hojaRuta?.docNroInternal || '-'} | Viaje: ${hojaRuta?.VIAJE || '-'}`);
-    logger.append('info', `Transporte: ${transporte?.razonSocialTransportista || '-'} (CUIT: ${transporte?.cuitTransportista || '-'}) | Patente: ${transporte?.patente || '-'} | Acoplado: ${transporte?.patenteAcoplado || 'N/A'} | Salida: ${transporte?.fechaPartida || '-'} ${transporte?.horaPartida || '-'}`);
-    logger.append('info', `Remitos seleccionados (${total}): ${remitos.map(r => r.comprobante || r.docNroInt || r.id).join(', ')}`);
-    logger.append('info', `Config ARBA: mode=${arbaPlaywright.cotMode} supervisor=${arbaPlaywright.supervisorMode} finalConfirm=${arbaPlaywright.finalConfirmEnabled} maxTabla=${arbaPlaywright.maxProductosTabla} agruparExcedente=${arbaPlaywright.agruparProductosExcedente}`);
-
     try {
+        job = await jobStore.getJob(jobId);
+        if (!job) {
+            console.warn(`[COT Job ${jobId}] Estado inicial no encontrado en jobStore (${jobStore.getDriver()}); reconstruyendo respaldo en el worker.`);
+            job = _buildInitialJob(jobId, { hojaRuta, transporte, remitos });
+        }
+
+        job.percent = Math.max(job.percent || 0, 2);
+        job.currentStepDescription = 'Worker iniciado. Preparando navegador headless...';
+        await persistJob(true);
+
+        const ArbaPlaywrightService = require('../services/arbaPlaywrightService');
+        arbaPlaywright = new ArbaPlaywrightService();
+        logger = _createMemoryLogger();
+
+        logger.append('info', `=== INICIO JOB ${jobId} (driver=${jobStore.getDriver()}, serverless=${arbaPlaywright.isServerless}) ===`);
+        logger.append('info', `Operador: ${usuarioEjecutor?.name || '-'} (${usuarioEjecutor?.email || '-'})`);
+        logger.append('info', `Hoja de Ruta: ${hojaRuta?.DOCNROINTERNO || hojaRuta?.docNroInternal || '-'} | Viaje: ${hojaRuta?.VIAJE || '-'}`);
+        logger.append('info', `Transporte: ${transporte?.razonSocialTransportista || '-'} (CUIT: ${transporte?.cuitTransportista || '-'}) | Patente: ${transporte?.patente || '-'} | Acoplado: ${transporte?.patenteAcoplado || 'N/A'} | Salida: ${transporte?.fechaPartida || '-'} ${transporte?.horaPartida || '-'}`);
+        logger.append('info', `Remitos seleccionados (${total}): ${remitos.map(r => r.comprobante || r.docNroInt || r.id).join(', ')}`);
+        logger.append('info', `Config ARBA: mode=${arbaPlaywright.cotMode} supervisor=${arbaPlaywright.supervisorMode} finalConfirm=${arbaPlaywright.finalConfirmEnabled} maxTabla=${arbaPlaywright.maxProductosTabla} agruparExcedente=${arbaPlaywright.agruparProductosExcedente}`);
+
         if (isPersistent) {
             await syncCancelSignal();
             cancelPollTimer = setInterval(syncCancelSignal, cancelPollMs);
@@ -501,18 +552,21 @@ async function ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, trans
         }
         await persistJob(true);
     } catch (fatalErr) {
-        console.error(`[COT Job ${jobId}] Error general controlado:`, fatalErr.message);
+        console.error(`[COT Job ${jobId}] Error general controlado:`, fatalErr);
+        if (!job) {
+            job = _buildInitialJob(jobId, { hojaRuta, transporte, remitos });
+        }
         job.status = 'error';
-        job.error = fatalErr.message;
+        job.error = fatalErr.message || 'Error inesperado ejecutando el lote.';
         job.finishedAt = new Date().toISOString();
-        job.currentStepDescription = `Proceso interrumpido: ${fatalErr.message}`;
+        job.currentStepDescription = `Proceso interrumpido: ${job.error}`;
         await persistJob(true);
     } finally {
         if (cancelPollTimer) {
             clearInterval(cancelPollTimer);
             cancelPollTimer = null;
         }
-        if (arbaSession) {
+        if (arbaSession && arbaPlaywright) {
             await arbaPlaywright.cerrarSesionArba(arbaSession, {
                 humanSimulation,
                 isCancelled: () => control.cancelled,
@@ -547,43 +601,7 @@ const iniciarRegeneracionLote = async (req, res) => {
         }
 
         const jobId = crypto.randomUUID();
-        const now = Date.now();
-
-        const initialJob = {
-            jobId,
-            status: 'running',
-            percent: 0,
-            currentStepDescription: 'Preparando ejecución en segundo plano...',
-            currentRemitoIndex: 0,
-            totalRemitos: remitos.length,
-            startedAt: new Date(now).toISOString(),
-            startedAtMs: now,
-            finishedAt: null,
-            cancelled: false,
-            cancelledAtStep: null,
-            hojaRuta,
-            transporte: {
-                ...transporte,
-                cuitTransportista: String(transporte.cuitTransportista || '').replace(/\D/g, ''),
-                patente: String(transporte.patente || '').toUpperCase().trim(),
-                patenteAcoplado: String(transporte.patenteAcoplado || '').toUpperCase().trim()
-            },
-            results: remitos.map(r => ({
-                remitoId: r.id,
-                comprobante: r.comprobante || r.docNroInt || String(r.id),
-                docNroInt: r.docNroInt || '',
-                cliente: r.cliente || '',
-                importeTotal: r.importeTotal ?? null,
-                cantidadProductos: r.cantidadItems ?? null,
-                pending: true,
-                status: 'pending',
-                success: false,
-                nroCOT: null,
-                error: null
-            })),
-            emailSummary: { sent: false, recipients: [], error: null },
-            error: null
-        };
+        const initialJob = _buildInitialJob(jobId, { hojaRuta, transporte, remitos });
 
         await jobStore.createJob(jobId, initialJob);
 
@@ -597,6 +615,9 @@ const iniciarRegeneracionLote = async (req, res) => {
                     remitos,
                     humanSimulation
                 });
+                initialJob.percent = 1;
+                initialJob.currentStepDescription = 'Worker en segundo plano encolado. Aguardando inicio...';
+                await jobStore.saveJob(jobId, initialJob);
             } catch (dispatchErr) {
                 console.error(`[COT Job ${jobId}] Error despachando Background Function:`, dispatchErr.message);
                 initialJob.status = 'error';
@@ -694,6 +715,12 @@ const cancelarRegeneracionLote = async (req, res) => {
  */
 const obtenerEstadoLote = async (req, res) => {
     try {
+        if (typeof res.setHeader === 'function') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+        }
+
         const { jobId } = req.params;
         const job = await jobStore.getJob(jobId);
 

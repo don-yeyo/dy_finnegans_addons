@@ -58,7 +58,9 @@ export const COTService = {
     iniciarLote: (data) =>
         api.post('/cot/regenerar-lote', data),
     obtenerEstadoLote: (jobId) =>
-        api.get(`/cot/regenerar-lote/${encodeURIComponent(jobId)}`),
+        api.get(`/cot/regenerar-lote/${encodeURIComponent(jobId)}`, {
+            params: { _t: Date.now() }
+        }),
     cancelarLote: (jobId) =>
         api.post(`/cot/regenerar-lote/${encodeURIComponent(jobId)}/cancelar`),
 };
