@@ -1,6 +1,4 @@
 const { chromium } = require('playwright-core');
-const chromiumMinModule = require('@sparticuz/chromium-min');
-const chromiumMin = chromiumMinModule?.default || chromiumMinModule;
 const ArbaService = require('./arbaService');
 
 const DEFAULT_REGLAS_AGRUPAMIENTO_FAMILIAS = [
@@ -820,14 +818,27 @@ class ArbaPlaywrightService {
     }
 
     /**
+     * Carga dinámicamente @sparticuz/chromium-min (ESM-only) evitando que esbuild lo compile a require().
+     */
+    async _loadChromiumMin() {
+        const resolvedPath = require.resolve('@sparticuz/chromium-min');
+        const { pathToFileURL } = require('url');
+        const nativeImport = new Function('specifier', 'return import(specifier);');
+        const mod = await nativeImport(pathToFileURL(resolvedPath).href);
+        const chromiumMin = mod?.default || mod;
+        if (typeof chromiumMin?.executablePath !== 'function') {
+            throw new Error('No se encontró executablePath() en @sparticuz/chromium-min para entorno serverless.');
+        }
+        return chromiumMin;
+    }
+
+    /**
      * Inicia una instancia de Chromium en entorno serverless (@sparticuz/chromium-min) o local
      * (Modo Supervisor visible o Headless con canal Chrome), manteniendo parámetros regionales coherentes.
      */
     async _launchBrowser() {
         if (this.isServerless) {
-            if (typeof chromiumMin?.executablePath !== 'function') {
-                throw new Error('No se encontró executablePath() en @sparticuz/chromium-min para entorno serverless.');
-            }
+            const chromiumMin = await this._loadChromiumMin();
             const executablePath = await chromiumMin.executablePath(this.chromiumPackUrl);
             const args = Array.from(new Set([
                 ...(Array.isArray(chromiumMin.args) ? chromiumMin.args : []),
