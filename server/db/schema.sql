@@ -1,0 +1,76 @@
+-- Esquema independiente de automatización COT ARBA
+-- Compatible con MySQL 5.6 (InnoDB, utf8mb4, índices <= 191 chars)
+
+CREATE TABLE IF NOT EXISTS cot_jobs (
+    job_id CHAR(36) NOT NULL PRIMARY KEY,
+    parent_job_id CHAR(36) NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    percent INT NOT NULL DEFAULT 0,
+    current_step VARCHAR(500) NULL,
+    current_item_index INT NOT NULL DEFAULT 0,
+    total_items INT NOT NULL DEFAULT 0,
+    processed_count INT NOT NULL DEFAULT 0,
+    success_count INT NOT NULL DEFAULT 0,
+    error_count INT NOT NULL DEFAULT 0,
+    cancelled_count INT NOT NULL DEFAULT 0,
+    uncertain_count INT NOT NULL DEFAULT 0,
+    created_by_email VARCHAR(191) NOT NULL,
+    created_by_name VARCHAR(191) NULL,
+    hoja_ruta_nro VARCHAR(100) NULL,
+    hoja_ruta_json LONGTEXT NULL,
+    transporte_json LONGTEXT NULL,
+    options_json LONGTEXT NULL,
+    email_summary_json LONGTEXT NULL,
+    error_message TEXT NULL,
+    cancel_requested_at DATETIME NULL,
+    cancelled_by VARCHAR(191) NULL,
+    cancelled_at_step VARCHAR(500) NULL,
+    worker_id VARCHAR(128) NULL,
+    heartbeat_at DATETIME NULL,
+    started_at DATETIME NULL,
+    finished_at DATETIME NULL,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    KEY idx_cot_jobs_status_created (status, created_at),
+    KEY idx_cot_jobs_creator (created_by_email, created_at),
+    KEY idx_cot_jobs_heartbeat (status, heartbeat_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS cot_job_items (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    job_id CHAR(36) NOT NULL,
+    item_index INT NOT NULL,
+    remito_id VARCHAR(100) NOT NULL,
+    comprobante VARCHAR(100) NULL,
+    doc_nro_int VARCHAR(100) NULL,
+    cliente VARCHAR(191) NULL,
+    importe_total DECIMAL(15,2) NULL,
+    cantidad_productos INT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    nro_cot VARCHAR(64) NULL,
+    error_code VARCHAR(64) NULL,
+    error_message TEXT NULL,
+    requires_verification TINYINT(1) NOT NULL DEFAULT 0,
+    attempts INT NOT NULL DEFAULT 0,
+    remito_json LONGTEXT NULL,
+    result_detail_json LONGTEXT NULL,
+    started_at DATETIME NULL,
+    finished_at DATETIME NULL,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    KEY idx_cot_items_job_idx (job_id, item_index),
+    KEY idx_cot_items_remito_status (remito_id, status),
+    CONSTRAINT fk_cot_items_job FOREIGN KEY (job_id) REFERENCES cot_jobs (job_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS cot_job_logs (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    job_id CHAR(36) NOT NULL,
+    item_id BIGINT NULL,
+    level VARCHAR(16) NOT NULL DEFAULT 'INFO',
+    step VARCHAR(255) NULL,
+    message TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    KEY idx_cot_logs_job_id (job_id, id),
+    CONSTRAINT fk_cot_logs_job FOREIGN KEY (job_id) REFERENCES cot_jobs (job_id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
