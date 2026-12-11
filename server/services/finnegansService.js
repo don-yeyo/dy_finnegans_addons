@@ -83,9 +83,21 @@ class FinnegansService {
     }
 
     /**
+     * Lanza JOB_CANCELLED si el AbortSignal recibido ya fue abortado.
+     */
+    _throwIfAborted(signal) {
+        if (signal?.aborted) {
+            const err = new Error('Proceso cancelado por el usuario.');
+            err.code = 'JOB_CANCELLED';
+            throw err;
+        }
+    }
+
+    /**
      * Obtiene y cachea el Access Token OAuth2 (client_credentials).
      */
-    async _getAccessToken() {
+    async _getAccessToken({ signal } = {}) {
+        this._throwIfAborted(signal);
         if (this._accessToken && this._tokenExpiry && Date.now() < this._tokenExpiry - 60000) {
             return this._accessToken;
         }
@@ -98,7 +110,8 @@ class FinnegansService {
 
         console.log(`[Finnegans] Solicitando nuevo Access Token a: ${this.tokenUrl}`);
         const response = await axios.get(`${this.tokenUrl}?${params.toString()}`, {
-            timeout: this.timeout
+            timeout: this.timeout,
+            signal
         });
 
         this._accessToken = response.data.toString().trim();
@@ -110,8 +123,9 @@ class FinnegansService {
     /**
      * Ejecuta un reporte de Finnegans con los parámetros dados.
      */
-    async executeReport(reportName, params = {}) {
-        const token = await this._getAccessToken();
+    async executeReport(reportName, params = {}, { signal } = {}) {
+        this._throwIfAborted(signal);
+        const token = await this._getAccessToken({ signal });
         const url = `${this.apiBase}/reports/${reportName}`;
 
         const queryParams = {
@@ -123,7 +137,8 @@ class FinnegansService {
 
         const response = await axios.get(url, {
             params: queryParams,
-            timeout: this.timeout
+            timeout: this.timeout,
+            signal
         });
 
         return response.data;
@@ -132,8 +147,9 @@ class FinnegansService {
     /**
      * Consulta genérica a un endpoint REST de Finnegans.
      */
-    async query(endpoint, params = {}) {
-        const token = await this._getAccessToken();
+    async query(endpoint, params = {}, { signal } = {}) {
+        this._throwIfAborted(signal);
+        const token = await this._getAccessToken({ signal });
         const url = `${this.apiBase}/${endpoint}`;
 
         const queryParams = { ACCESS_TOKEN: token, ...params };
@@ -141,7 +157,8 @@ class FinnegansService {
 
         const response = await axios.get(url, {
             params: queryParams,
-            timeout: this.timeout
+            timeout: this.timeout,
+            signal
         });
 
         return response.data;
@@ -514,11 +531,11 @@ class FinnegansService {
     /**
      * Obtiene el detalle de un remito para la generación de COT (cabecera + ítems).
      */
-    async getDetalleRemitoCOT(transaccionId) {
+    async getDetalleRemitoCOT(transaccionId, { signal } = {}) {
         const params = {
             PARAMWEBREPORT_TransaccionID: transaccionId
         };
-        return this.executeReport(this.cotMasivoReport, params);
+        return this.executeReport(this.cotMasivoReport, params, { signal });
     }
 
     /**
@@ -771,7 +788,7 @@ class FinnegansService {
     /**
      * Consulta la ficha individual de un producto en Finnegans ERP (/api/producto/{codigo}) con caché en memoria.
      */
-    async getProductoByCodigo(codigo) {
+    async getProductoByCodigo(codigo, { signal } = {}) {
         const cleanCode = String(codigo || '').trim();
         if (!cleanCode) return null;
 
@@ -783,7 +800,7 @@ class FinnegansService {
             this._productoDetalleCache.delete(cleanCode);
         }
 
-        const data = await this.query(`producto/${encodeURIComponent(cleanCode)}`);
+        const data = await this.query(`producto/${encodeURIComponent(cleanCode)}`, {}, { signal });
         if (data) {
             this._productoDetalleCache.set(cleanCode, {
                 data,
@@ -797,7 +814,8 @@ class FinnegansService {
      * Enriquece los ítems de un remito con `familiaCodigo` (ProductoFamiliaCodigo) desde GET /api/producto/{codigo},
      * ejecutando consultas en lotes concurrentes y aprovechando caché en memoria.
      */
-    async enriquecerFamiliasProductos(items = [], onLog = null) {
+    async enriquecerFamiliasProductos(items = [], onLog = null, { signal } = {}) {
+        this._throwIfAborted(signal);
         const lista = Array.isArray(items) ? items : [];
         if (lista.length === 0) return [];
 
@@ -812,13 +830,19 @@ class FinnegansService {
         const concurrency = Math.max(1, this.productosConcurrency || 6);
 
         for (let i = 0; i < codigosFaltantes.length; i += concurrency) {
+            this._throwIfAborted(signal);
             const batch = codigosFaltantes.slice(i, i + concurrency);
             await Promise.all(batch.map(async (codigo) => {
                 try {
-                    const prod = await this.getProductoByCodigo(codigo);
+                    const prod = await this.getProductoByCodigo(codigo, { signal });
                     const familia = String(prod?.ProductoFamiliaCodigo || '').trim().toUpperCase();
                     familiaPorCodigo.set(codigo, familia);
                 } catch (err) {
+                    if (signal?.aborted || err.code === 'ERR_CANCELED' || err.code === 'JOB_CANCELLED') {
+                        const cancelErr = new Error('Proceso cancelado por el usuario.');
+                        cancelErr.code = 'JOB_CANCELLED';
+                        throw cancelErr;
+                    }
                     const msg = `No se pudo obtener ProductoFamiliaCodigo para producto "${codigo}": ${err.message}`;
                     console.warn(`[Finnegans] ${msg}`);
                     if (typeof onLog === 'function') {
@@ -1036,7 +1060,7 @@ class FinnegansService {
     /**
      * Consulta la ficha del cliente en Finnegans ERP (/api/cliente/{codigo}) utilizando caché en memoria.
      */
-    async getClienteByCodigo(codigo) {
+    async getClienteByCodigo(codigo, { signal } = {}) {
         const cleanCode = String(codigo || '').trim();
         if (!cleanCode) return null;
 
@@ -1048,7 +1072,7 @@ class FinnegansService {
             this._clienteCache.delete(cleanCode);
         }
 
-        const data = await this.query(`cliente/${encodeURIComponent(cleanCode)}`);
+        const data = await this.query(`cliente/${encodeURIComponent(cleanCode)}`, {}, { signal });
         if (data) {
             this._clienteCache.set(cleanCode, { data, cachedAt: Date.now() });
         }
@@ -1058,7 +1082,7 @@ class FinnegansService {
     /**
      * Consulta una localidad en Finnegans ERP (/api/localidad/{codigo}) utilizando caché en memoria.
      */
-    async getLocalidadByCodigo(codigo) {
+    async getLocalidadByCodigo(codigo, { signal } = {}) {
         const cleanCode = String(codigo || '').trim();
         if (!cleanCode) return null;
 
@@ -1070,7 +1094,7 @@ class FinnegansService {
             this._localidadCache.delete(cleanCode);
         }
 
-        const data = await this.query(`localidad/${encodeURIComponent(cleanCode)}`);
+        const data = await this.query(`localidad/${encodeURIComponent(cleanCode)}`, {}, { signal });
         if (data) {
             this._localidadCache.set(cleanCode, { data, cachedAt: Date.now() });
         }
@@ -1081,7 +1105,8 @@ class FinnegansService {
      * Resuelve los datos de destinatario y su domicilio de entrega (priorizando Direcciones con Tipo === 2 en /api/cliente/{codigo}
      * y completando con la cabecera de USR_ViewApiCOTMasivo).
      */
-    async resolverDestinatarioEntrega(remito = {}, cabecera = {}) {
+    async resolverDestinatarioEntrega(remito = {}, cabecera = {}, { signal } = {}) {
+        this._throwIfAborted(signal);
         const docNroInt = String(remito.docNroInt || cabecera.DOCNROINT || '').trim();
         let clienteCodigo = '';
         let clienteData = null;
@@ -1090,16 +1115,21 @@ class FinnegansService {
 
         if (docNroInt) {
             try {
-                const despacho = await this.query(`despachoVenta/${encodeURIComponent(docNroInt)}`);
+                const despacho = await this.query(`despachoVenta/${encodeURIComponent(docNroInt)}`, {}, { signal });
                 clienteCodigo = String(despacho?.Cliente || '').trim();
             } catch (err) {
+                if (signal?.aborted || err.code === 'ERR_CANCELED' || err.code === 'JOB_CANCELLED') {
+                    const cancelErr = new Error('Proceso cancelado por el usuario.');
+                    cancelErr.code = 'JOB_CANCELLED';
+                    throw cancelErr;
+                }
                 console.warn(`[Finnegans] No se pudo consultar despachoVenta/${docNroInt}:`, err.message);
             }
         }
 
         if (clienteCodigo) {
             try {
-                clienteData = await this.getClienteByCodigo(clienteCodigo);
+                clienteData = await this.getClienteByCodigo(clienteCodigo, { signal });
                 const dirs = Array.isArray(clienteData?.Direcciones) ? clienteData.Direcciones : [];
                 dirEntrega =
                     dirs.find(d => Number(d.Tipo) === 2) ||
@@ -1109,15 +1139,25 @@ class FinnegansService {
 
                 if (dirEntrega?.LocalidadCodigo) {
                     try {
-                        const loc = await this.getLocalidadByCodigo(dirEntrega.LocalidadCodigo);
+                        const loc = await this.getLocalidadByCodigo(dirEntrega.LocalidadCodigo, { signal });
                         if (loc?.Nombre) {
                             localidadEntregaNombre = String(loc.Nombre).trim();
                         }
                     } catch (locErr) {
+                        if (signal?.aborted || locErr.code === 'ERR_CANCELED' || locErr.code === 'JOB_CANCELLED') {
+                            const cancelErr = new Error('Proceso cancelado por el usuario.');
+                            cancelErr.code = 'JOB_CANCELLED';
+                            throw cancelErr;
+                        }
                         console.warn(`[Finnegans] No se pudo resolver localidad ${dirEntrega.LocalidadCodigo}:`, locErr.message);
                     }
                 }
             } catch (cliErr) {
+                if (signal?.aborted || cliErr.code === 'ERR_CANCELED' || cliErr.code === 'JOB_CANCELLED') {
+                    const cancelErr = new Error('Proceso cancelado por el usuario.');
+                    cancelErr.code = 'JOB_CANCELLED';
+                    throw cancelErr;
+                }
                 console.warn(`[Finnegans] No se pudo consultar cliente/${clienteCodigo}:`, cliErr.message);
             }
         }

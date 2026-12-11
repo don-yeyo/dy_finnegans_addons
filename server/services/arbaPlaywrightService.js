@@ -44,7 +44,7 @@ class ArbaPlaywrightService {
         this.supervisorHoldOpenMs = parseInt(process.env.ARBA_SUPERVISOR_HOLD_OPEN_MS, 10) || 30000;
         this.finalConfirmEnabled = process.env.ARBA_FINAL_CONFIRM_ENABLED === 'true';
         this.docTipoComprobante = (process.env.ARBA_DOC_TIPO_COMPROBANTE || 'REMITO R').trim();
-        this.channel = (process.env.ARBA_PLAYWRIGHT_CHANNEL || 'chrome').trim();
+        this.channel = (process.env.ARBA_PLAYWRIGHT_CHANNEL !== undefined ? process.env.ARBA_PLAYWRIGHT_CHANNEL : 'chrome').trim();
         this.targetUrl = (
             process.env.ARBA_PLAYWRIGHT_TARGET_URL ||
             'https://www.arba.gov.ar/GuiaTramites/TramiteSeleccionado.asp?tramite=652&categ=34'
@@ -158,6 +158,16 @@ class ArbaPlaywrightService {
         };
 
         this.arbaService = new ArbaService();
+        this._activeCancelCheck = null;
+        this._activeAbortSignal = null;
+    }
+
+    /**
+     * Registra la señal de cancelación activa de la operación en curso.
+     */
+    _setActiveCancellation(isCancelled = null, abortSignal = null) {
+        this._activeCancelCheck = typeof isCancelled === 'function' ? isCancelled : null;
+        this._activeAbortSignal = abortSignal || null;
     }
 
     /**
@@ -170,43 +180,148 @@ class ArbaPlaywrightService {
     }
 
     /**
-     * Verifica si el usuario solicitó cancelar el lote en curso.
+     * Construye una excepción estándar de cancelación cooperativa.
      */
-    _checkCancelled(isCancelled) {
-        if (typeof isCancelled === 'function' && isCancelled()) {
-            const err = new Error('Proceso cancelado por el usuario.');
-            err.code = 'JOB_CANCELLED';
-            throw err;
+    _createCancelError() {
+        const err = new Error('Proceso cancelado por el usuario.');
+        err.code = 'JOB_CANCELLED';
+        return err;
+    }
+
+    /**
+     * Verifica si el usuario solicitó cancelar vía callback o AbortSignal.
+     */
+    _checkCancelled(isCancelled = null, abortSignal = null) {
+        const checkFn = isCancelled || this._activeCancelCheck;
+        const sig = abortSignal || this._activeAbortSignal;
+        if (sig?.aborted || (typeof checkFn === 'function' && checkFn())) {
+            throw this._createCancelError();
         }
     }
 
     /**
-     * Pausa asíncrona con soporte de cancelación inmediata en intervalos cortos.
+     * Ejecuta una promesa compitiendo contra una señal de cancelación cooperativa para abortar esperas largas al instante.
      */
-    async _sleep(ms, isCancelled = null) {
-        if (typeof isCancelled !== 'function') {
-            return new Promise(resolve => setTimeout(resolve, ms));
+    async _raceAbort(promise, isCancelled = null, abortSignal = null) {
+        const checkFn = isCancelled || this._activeCancelCheck;
+        const sig = abortSignal || this._activeAbortSignal;
+        this._checkCancelled(checkFn, sig);
+        if (!sig && typeof checkFn !== 'function') {
+            return promise;
         }
 
-        const stepMs = 150;
-        let elapsed = 0;
-        while (elapsed < ms) {
-            this._checkCancelled(isCancelled);
-            const chunk = Math.min(stepMs, ms - elapsed);
-            await new Promise(resolve => setTimeout(resolve, chunk));
-            elapsed += chunk;
+        // Evitar unhandled rejection si la promesa subyacente falla luego del aborto
+        Promise.resolve(promise).catch(() => { });
+
+        let abortHandler = null;
+        let pollTimer = null;
+
+        const cancelPromise = new Promise((_, reject) => {
+            const triggerCancel = () => reject(this._createCancelError());
+
+            if (sig) {
+                if (sig.aborted) {
+                    triggerCancel();
+                    return;
+                }
+                abortHandler = () => triggerCancel();
+                sig.addEventListener('abort', abortHandler, { once: true });
+            }
+
+            if (typeof checkFn === 'function') {
+                pollTimer = setInterval(() => {
+                    if (checkFn()) {
+                        triggerCancel();
+                    }
+                }, 150);
+                if (typeof pollTimer.unref === 'function') pollTimer.unref();
+            }
+        });
+
+        try {
+            return await Promise.race([promise, cancelPromise]);
+        } finally {
+            if (sig && abortHandler) {
+                sig.removeEventListener('abort', abortHandler);
+            }
+            if (pollTimer) {
+                clearInterval(pollTimer);
+            }
         }
-        this._checkCancelled(isCancelled);
+    }
+
+    /**
+     * Pausa asíncrona con soporte de cancelación inmediata vía AbortSignal y callback isCancelled.
+     */
+    async _sleep(ms, isCancelled = null, abortSignal = null) {
+        const checkFn = isCancelled || this._activeCancelCheck;
+        const sig = abortSignal || this._activeAbortSignal;
+        this._checkCancelled(checkFn, sig);
+        const targetMs = Math.max(0, Number(ms) || 0);
+        if (targetMs === 0) return;
+
+        if (!sig && typeof checkFn !== 'function') {
+            return new Promise(resolve => setTimeout(resolve, targetMs));
+        }
+
+        return new Promise((resolve, reject) => {
+            let mainTimer = null;
+            let pollTimer = null;
+            let settled = false;
+
+            const cleanup = () => {
+                if (mainTimer) clearTimeout(mainTimer);
+                if (pollTimer) clearInterval(pollTimer);
+                if (sig && onAbort) {
+                    sig.removeEventListener('abort', onAbort);
+                }
+            };
+
+            const finishResolve = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve();
+            };
+
+            const finishReject = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(this._createCancelError());
+            };
+
+            const onAbort = () => finishReject();
+
+            if (sig) {
+                if (sig.aborted) return finishReject();
+                sig.addEventListener('abort', onAbort, { once: true });
+            }
+
+            if (typeof checkFn === 'function') {
+                pollTimer = setInterval(() => {
+                    if (checkFn()) finishReject();
+                }, 100);
+                if (typeof pollTimer.unref === 'function') pollTimer.unref();
+            }
+
+            mainTimer = setTimeout(() => {
+                if (sig?.aborted || (typeof checkFn === 'function' && checkFn())) {
+                    return finishReject();
+                }
+                finishResolve();
+            }, targetMs);
+        });
     }
 
     /**
      * Pausa variable para emular tiempos de lectura y reacción humana.
      */
-    async humanPause(minMs = 250, maxMs = 700, enabled = this.humanSimulation, isCancelled = null) {
-        this._checkCancelled(isCancelled);
+    async humanPause(minMs = 250, maxMs = 700, enabled = this.humanSimulation, isCancelled = null, abortSignal = null) {
+        this._checkCancelled(isCancelled, abortSignal);
         if (!enabled) return;
         const delay = this._randomInt(minMs, maxMs);
-        await this._sleep(delay, isCancelled);
+        await this._sleep(delay, isCancelled, abortSignal);
     }
 
     /**
@@ -521,12 +636,14 @@ class ArbaPlaywrightService {
      * Mueve el mouse de forma gradual hacia un elemento y ejecuta el clic.
      */
     async humanMoveAndClick(page, selector, enabled = this.humanSimulation, clickTimeoutMs = this.timeoutMs) {
+        this._checkCancelled();
         const locator = page.locator(selector).first();
-        await locator.waitFor({ state: 'visible', timeout: Math.min(this.timeoutMs, clickTimeoutMs) });
+        await this._raceAbort(locator.waitFor({ state: 'visible', timeout: Math.min(this.timeoutMs, clickTimeoutMs) }));
         await locator.scrollIntoViewIfNeeded().catch(() => { });
+        this._checkCancelled();
 
         if (!enabled) {
-            await locator.click({ timeout: clickTimeoutMs });
+            await this._raceAbort(locator.click({ timeout: clickTimeoutMs }));
             return;
         }
 
@@ -534,11 +651,11 @@ class ArbaPlaywrightService {
         if (box) {
             const targetX = box.x + box.width * (0.25 + Math.random() * 0.5);
             const targetY = box.y + box.height * (0.25 + Math.random() * 0.5);
-            await page.mouse.move(targetX, targetY, { steps: this._randomInt(8, 18) });
+            await this._raceAbort(page.mouse.move(targetX, targetY, { steps: this._randomInt(8, 18) }));
             await this.humanPause(80, 220, true);
-            await page.mouse.click(targetX, targetY);
+            await this._raceAbort(page.mouse.click(targetX, targetY));
         } else {
-            await locator.click({ timeout: clickTimeoutMs });
+            await this._raceAbort(locator.click({ timeout: clickTimeoutMs }));
         }
     }
 
@@ -595,13 +712,14 @@ class ArbaPlaywrightService {
      * Escribe texto en un campo simulando cadencia humana, errores ocasionales y corrección con Backspace.
      */
     async humanType(page, selector, value, enabled = this.humanSimulation) {
+        this._checkCancelled();
         const text = String(value ?? '');
         const locator = page.locator(selector).first();
-        await locator.waitFor({ state: 'visible', timeout: this.timeoutMs });
+        await this._raceAbort(locator.waitFor({ state: 'visible', timeout: this.timeoutMs }));
         await locator.scrollIntoViewIfNeeded().catch(() => { });
 
         if (!enabled) {
-            await locator.fill(text);
+            await this._raceAbort(locator.fill(text));
             return;
         }
 
@@ -611,17 +729,18 @@ class ArbaPlaywrightService {
         await this.humanPause(120, 280, true);
 
         for (let i = 0; i < text.length; i++) {
+            this._checkCancelled();
             const ch = text[i];
 
             if (text.length > 2 && /[a-zA-Z0-9]/.test(ch) && Math.random() < this.typoProbability) {
                 const wrongChar = this._getNearbyTypoChar(ch);
-                await page.keyboard.type(wrongChar, { delay: this._randomInt(this.minDelayMs, this.maxDelayMs) });
+                await this._raceAbort(page.keyboard.type(wrongChar, { delay: this._randomInt(this.minDelayMs, this.maxDelayMs) }));
                 await this._sleep(this._randomInt(150, 340));
-                await page.keyboard.press('Backspace');
+                await this._raceAbort(page.keyboard.press('Backspace'));
                 await this._sleep(this._randomInt(90, 190));
             }
 
-            await page.keyboard.type(ch, { delay: this._randomInt(this.minDelayMs, this.maxDelayMs) });
+            await this._raceAbort(page.keyboard.type(ch, { delay: this._randomInt(this.minDelayMs, this.maxDelayMs) }));
         }
 
         await this.humanPause(150, this.actionPauseMs, true);
@@ -767,7 +886,7 @@ class ArbaPlaywrightService {
 
             const waitPerTry = intento < this.localidadAjaxRetries ? Math.min(25000, this.timeoutMs) : this.timeoutMs;
             try {
-                await page.waitForFunction(
+                await this._raceAbort(page.waitForFunction(
                     ({ sel, prev, expectedVal }) => {
                         const el = document.querySelector(sel);
                         if (!el) return false;
@@ -783,10 +902,11 @@ class ArbaPlaywrightService {
                         expectedVal: expectedLocalidadVal || null
                     },
                     { timeout: waitPerTry }
-                );
+                ));
                 lastErr = null;
                 break;
             } catch (err) {
+                if (err.code === 'JOB_CANCELLED') throw err;
                 lastErr = err;
                 if (intento < this.localidadAjaxRetries) {
                     console.warn(`[ArbaPlaywright] Localidades del emisor (${targetValue}) demoró intento ${intento}/${this.localidadAjaxRetries}; reintentando trigger change...`);
@@ -859,6 +979,9 @@ class ArbaPlaywrightService {
             '--disable-dev-shm-usage',
             `--lang=${this.locale}`
         ];
+        if (this.headless) {
+            launchArgs.push('--disable-gpu');
+        }
         if (this.supervisorMode) {
             launchArgs.push('--start-maximized');
         }
@@ -937,26 +1060,27 @@ class ArbaPlaywrightService {
      * tanto el HTML como los scripts del pie de página terminaron de cargar antes de interactuar.
      */
     async _esperarPantallaLista(page, { requiredSelector, urlIncludes = null, readyFn = null, timeoutMs = this.timeoutMs } = {}) {
+        this._checkCancelled();
         const effTimeout = timeoutMs || this.timeoutMs;
-        await page.waitForLoadState('domcontentloaded', { timeout: effTimeout }).catch(() => { });
-        await page.waitForLoadState('load', { timeout: Math.min(15000, effTimeout) }).catch(() => { });
+        await this._raceAbort(page.waitForLoadState('domcontentloaded', { timeout: effTimeout }).catch(() => { }));
+        await this._raceAbort(page.waitForLoadState('load', { timeout: Math.min(15000, effTimeout) }).catch(() => { }));
 
         if (urlIncludes) {
-            await page.waitForFunction(
+            await this._raceAbort(page.waitForFunction(
                 (frag) => window.location.href.includes(frag),
                 urlIncludes,
                 { timeout: effTimeout }
-            );
+            ));
         }
 
         if (requiredSelector) {
-            await page.locator(requiredSelector).first().waitFor({ state: 'visible', timeout: effTimeout });
+            await this._raceAbort(page.locator(requiredSelector).first().waitFor({ state: 'visible', timeout: effTimeout }));
         }
 
         if (typeof readyFn === 'function') {
-            await page.waitForFunction(readyFn, null, { timeout: effTimeout });
+            await this._raceAbort(page.waitForFunction(readyFn, null, { timeout: effTimeout }));
         } else {
-            await page.waitForFunction(() => document.readyState !== 'loading', null, { timeout: Math.min(10000, effTimeout) }).catch(() => { });
+            await this._raceAbort(page.waitForFunction(() => document.readyState !== 'loading', null, { timeout: Math.min(10000, effTimeout) }).catch(() => { }));
         }
     }
 
@@ -1058,7 +1182,7 @@ class ArbaPlaywrightService {
 
             const waitPerTry = intento < this.localidadAjaxRetries ? Math.min(25000, this.timeoutMs) : this.timeoutMs;
             try {
-                await page.waitForFunction(
+                await this._raceAbort(page.waitForFunction(
                     ({ sel, prev }) => {
                         const el = document.querySelector(sel);
                         if (!el) return false;
@@ -1068,10 +1192,11 @@ class ArbaPlaywrightService {
                     },
                     { sel: locSel, prev: prevSnapshot },
                     { timeout: waitPerTry }
-                );
+                ));
                 lastErr = null;
                 break;
             } catch (err) {
+                if (err.code === 'JOB_CANCELLED') throw err;
                 lastErr = err;
                 if (intento < this.localidadAjaxRetries) {
                     console.warn(`[ArbaPlaywright] Localidades destinatario (${matchedOpt.value}) demoró intento ${intento}/${this.localidadAjaxRetries}; reintentando AJAX...`);
@@ -1261,11 +1386,12 @@ class ArbaPlaywrightService {
      * evitando que el primer clic en botonAgregar ocurra antes de inicializar la tabla de productos.
      */
     async _esperarCargaInicialPrepareProducto(page, onLog = null) {
-        await page.waitForLoadState('domcontentloaded', { timeout: this.timeoutMs }).catch(() => { });
-        await page.waitForLoadState('load', { timeout: Math.min(15000, this.timeoutMs) }).catch(() => { });
+        this._checkCancelled();
+        await this._raceAbort(page.waitForLoadState('domcontentloaded', { timeout: this.timeoutMs }).catch(() => { }));
+        await this._raceAbort(page.waitForLoadState('load', { timeout: Math.min(15000, this.timeoutMs) }).catch(() => { }));
 
         const firstCodeSel = `[name="${this.selectors.itemCodigoUnicoPrefix}[0]"]`;
-        await page.waitForFunction(
+        await this._raceAbort(page.waitForFunction(
             ({ sel0 }) => {
                 if (typeof window.agregarProducto !== 'function') return false;
                 if (typeof window.validarProductosCargados !== 'function') return false;
@@ -1278,7 +1404,7 @@ class ArbaPlaywrightService {
             },
             { sel0: firstCodeSel },
             { timeout: this.timeoutMs }
-        );
+        ));
 
         const initMeta = await page.evaluate(() => ({
             cantProductos: document.querySelector('#cantProductos')?.value || '',
@@ -1525,10 +1651,11 @@ class ArbaPlaywrightService {
                         const waitSliceMs = intento < this.productoAgregarRetries ? 4000 : Math.min(12000, this.timeoutMs);
 
                         try {
-                            await activePage.locator(nextCodeSel).first().waitFor({ state: 'visible', timeout: waitSliceMs });
+                            await this._raceAbort(activePage.locator(nextCodeSel).first().waitFor({ state: 'visible', timeout: waitSliceMs }));
                             habilitada = true;
                             break;
                         } catch (waitNextErr) {
+                            if (waitNextErr.code === 'JOB_CANCELLED') throw waitNextErr;
                             ultimoErrorWait = waitNextErr;
                             const diag = await this._leerMensajesValidacionProducto(activePage, idx);
 
@@ -1601,7 +1728,11 @@ class ArbaPlaywrightService {
                 confirmados: true
             };
         } catch (err) {
-            if (err.code !== 'JOB_CANCELLED') {
+            if (err.code === 'JOB_CANCELLED' && confirmInFlight) {
+                err.uncertain = true;
+                err.requiresVerification = true;
+                this._emitLog(onLog, 'warn', 'Cancelación ejecutada durante confirmación final ARBA: el resultado del remito es incierto y requiere verificación en ARBA.');
+            } else if (err.code !== 'JOB_CANCELLED') {
                 await this._logDomDiagnostics(activePage, err.message, onLog);
             }
             throw err;
@@ -1881,7 +2012,8 @@ class ArbaPlaywrightService {
      * Ejecuta la carga de Documentación Respaldatoria (Pasos 1-7), aceptación de operación (Pasos 8-9)
      * y confirmación final opcional (Paso 10 según ARBA_FINAL_CONFIRM_ENABLED).
      */
-    async _ejecutarCargaDocumentacionYConfirmacion(activePage, { remito, cabecera, destinatario = null, transporte = null }, onProgress, useHumanSim, isCancelled = null, onLog = null) {
+    async _ejecutarCargaDocumentacionYConfirmacion(activePage, { remito, cabecera, destinatario = null, transporte = null }, onProgress, useHumanSim, isCancelled = null, onLog = null, { abortSignal = null, onConfirmStateChange = null } = {}) {
+        let confirmInFlight = false;
         try {
             // Paso 1: Click en botón Agregar Documentación -> CodigoTrasladoMercaderiasPrepareDocumentacion.do
             this._checkCancelled(isCancelled);
@@ -1979,27 +2111,36 @@ class ArbaPlaywrightService {
                 };
             }
 
-            this._checkCancelled(isCancelled);
+            this._checkCancelled(isCancelled, abortSignal);
             onProgress?.('Confirmación 10/10: Confirmando emisión definitiva de COT en ARBA...', 99);
             const preConfirmUrl = activePage.url();
             // Único clic sobre confirmación final: esperar explícitamente transición a SaveCodigo.do o error visible (nunca reintentar para no duplicar COT)
-            await this.humanMoveAndClick(activePage, this.selectors.confirmarCotFinal, useHumanSim);
-            await activePage.waitForFunction(
-                ({ prevUrl }) => {
-                    const urlChanged = window.location.href !== prevUrl;
-                    if (urlChanged && document.readyState !== 'loading' && (document.body?.innerText || '').trim().length > 40) {
-                        return true;
-                    }
-                    const errEl = Array.from(document.querySelectorAll('.alert-danger, .error, .errors'))
-                        .find(el => el.offsetParent !== null && (el.textContent || '').trim().length > 0);
-                    return Boolean(errEl);
-                },
-                { prevUrl: preConfirmUrl },
-                { timeout: this.confirmTimeoutMs }
-            ).catch(() => { });
-            await activePage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => { });
-            await this._sleep(300, isCancelled);
-            await this.humanPause(200, 500, useHumanSim, isCancelled);
+            confirmInFlight = true;
+            onConfirmStateChange?.(true);
+            try {
+                await this.humanMoveAndClick(activePage, this.selectors.confirmarCotFinal, useHumanSim);
+                await this._raceAbort(activePage.waitForFunction(
+                    ({ prevUrl }) => {
+                        const urlChanged = window.location.href !== prevUrl;
+                        if (urlChanged && document.readyState !== 'loading' && (document.body?.innerText || '').trim().length > 40) {
+                            return true;
+                        }
+                        const errEl = Array.from(document.querySelectorAll('.alert-danger, .error, .errors'))
+                            .find(el => el.offsetParent !== null && (el.textContent || '').trim().length > 0);
+                        return Boolean(errEl);
+                    },
+                    { prevUrl: preConfirmUrl },
+                    { timeout: this.confirmTimeoutMs }
+                ).catch((e) => {
+                    if (e && e.code === 'JOB_CANCELLED') throw e;
+                }), isCancelled, abortSignal);
+                await this._raceAbort(activePage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => { }), isCancelled, abortSignal);
+                await this._sleep(300, isCancelled, abortSignal);
+                await this.humanPause(200, 500, useHumanSim, isCancelled, abortSignal);
+            } finally {
+                confirmInFlight = false;
+                onConfirmStateChange?.(false);
+            }
 
             const excludeNumbers = [
                 this.cuitEmpresa,
@@ -2050,7 +2191,11 @@ class ArbaPlaywrightService {
                 ]
             };
         } catch (err) {
-            if (err.code !== 'JOB_CANCELLED') {
+            if (err.code === 'JOB_CANCELLED' && confirmInFlight) {
+                err.uncertain = true;
+                err.requiresVerification = true;
+                this._emitLog(onLog, 'warn', 'Cancelación ejecutada durante confirmación final ARBA: el resultado del remito es incierto y requiere verificación en ARBA.');
+            } else if (err.code !== 'JOB_CANCELLED') {
                 await this._logDomDiagnostics(activePage, err.message, onLog);
             }
             throw err;
@@ -2060,7 +2205,7 @@ class ArbaPlaywrightService {
     /**
      * Completa el tramo operativo de un remito dentro de una sesión ARBA ya autenticada (Pasos 7 a 27 + Destinatario + Productos + Documentación).
      */
-    async _ejecutarFormularioRemitoEnSesion(activePage, datos, onProgress, useHumanSim, isCancelled = null, onLog = null) {
+    async _ejecutarFormularioRemitoEnSesion(activePage, datos, onProgress, useHumanSim, isCancelled = null, onLog = null, { abortSignal = null, onConfirmStateChange = null } = {}) {
         const { remito, cabecera, destinatario, transporte, productos } = datos;
 
         // Pasos 7-8: Menú CodigoTrasladoMercaderiasMenu.do (o menú lateral tras finalizar otro remito) -> Click en "Obtener Código" (#cmenu > li:nth-child(1) > a)
@@ -2069,10 +2214,10 @@ class ArbaPlaywrightService {
         onProgress?.('Pasos 7-8: Ingresando a "Obtener Código" y esperando carga del formulario...', 35);
         const menuLoc = activePage.locator(this.selectors.obtenerCodigo).first();
         if (!(await menuLoc.isVisible().catch(() => false))) {
-            await activePage.goto('https://cot.arba.gov.ar/TransporteBienes/CodigoTrasladoMercaderiasMenu.do', {
+            await this._raceAbort(activePage.goto('https://cot.arba.gov.ar/TransporteBienes/CodigoTrasladoMercaderiasMenu.do', {
                 waitUntil: 'domcontentloaded',
                 timeout: this.timeoutMs
-            }).catch(() => { });
+            }).catch(() => { }), isCancelled, abortSignal);
 
             // Si expiró la sesión en lotes largos y ARBA redirigió al SSO, re-autenticar automáticamente
             const currentUrl = activePage.url();
@@ -2083,7 +2228,7 @@ class ArbaPlaywrightService {
                 await this._completarLoginYMenuDesdeSSO(activePage, { onProgress, useHumanSim, isCancelled, onLog });
             }
         }
-        await menuLoc.waitFor({ state: 'visible', timeout: this.timeoutMs });
+        await this._raceAbort(menuLoc.waitFor({ state: 'visible', timeout: this.timeoutMs }), isCancelled, abortSignal);
         await this.humanPause(200, 450, useHumanSim, isCancelled);
         await this.humanMoveAndClick(activePage, this.selectors.obtenerCodigo, useHumanSim);
 
@@ -2242,7 +2387,8 @@ class ArbaPlaywrightService {
             onProgress,
             useHumanSim,
             isCancelled,
-            onLog
+            onLog,
+            { abortSignal, onConfirmStateChange }
         );
 
         this._checkCancelled(isCancelled);
@@ -2307,7 +2453,7 @@ class ArbaPlaywrightService {
     /**
      * Inicia navegador y ejecuta Pasos 1 a 5 (Guía, Login CUIT/CIT y Continuar hacia el menú COT de ARBA).
      */
-    async iniciarSesionArba({ onProgress, humanSimulation, isCancelled = null, onBrowserStarted = null, onLog = null } = {}) {
+    async iniciarSesionArba({ onProgress, humanSimulation, isCancelled = null, abortSignal = null, onBrowserStarted = null, onLog = null } = {}) {
         const useHumanSim = typeof humanSimulation === 'boolean' ? humanSimulation : this.humanSimulation;
         if (!this.targetUrl) {
             throw new Error('ARBA_PLAYWRIGHT_TARGET_URL no está configurada en las variables de entorno del servidor.');
@@ -2318,14 +2464,15 @@ class ArbaPlaywrightService {
 
         let browser = null;
         let context = null;
+        this._setActiveCancellation(isCancelled, abortSignal);
 
         try {
-            this._checkCancelled(isCancelled);
+            this._checkCancelled(isCancelled, abortSignal);
             const modoTexto = this.supervisorMode ? 'Modo Supervisor (visible)' : 'Segundo Plano (Headless)';
             onProgress?.(`Iniciando navegador e ingresando a ARBA en ${modoTexto}...`, 10);
             browser = await this._launchBrowser();
             onBrowserStarted?.({ browser, context: null });
-            this._checkCancelled(isCancelled);
+            this._checkCancelled(isCancelled, abortSignal);
 
             context = await browser.newContext(this._buildBrowserContextOptions(browser));
             if (this.blockNonEssentialAssets) {
@@ -2346,46 +2493,144 @@ class ArbaPlaywrightService {
             this._attachPageListeners(activePage, onLog);
 
             // Paso 1: Guía del trámite -> Iniciar trámite
-            this._checkCancelled(isCancelled);
+            this._checkCancelled(isCancelled, abortSignal);
             onProgress?.('Paso 1/5: Abriendo plataforma ARBA y presionando "Iniciar trámite"...', 15);
-            await activePage.goto(this.targetUrl, {
+            await this._raceAbort(activePage.goto(this.targetUrl, {
                 waitUntil: 'domcontentloaded',
                 timeout: this.timeoutMs
-            });
-            await this.humanPause(300, 650, useHumanSim, isCancelled);
+            }), isCancelled, abortSignal);
+            await this.humanPause(300, 650, useHumanSim, isCancelled, abortSignal);
 
             const popupPromise = context.waitForEvent('page', { timeout: 6000 }).catch(() => null);
             await this.humanMoveAndClick(activePage, this.selectors.iniciarTramite, useHumanSim);
-            const maybeNewPage = await popupPromise;
+            const maybeNewPage = await this._raceAbort(popupPromise, isCancelled, abortSignal);
             if (maybeNewPage) {
                 activePage = maybeNewPage;
                 activePage.setDefaultTimeout(this.timeoutMs);
                 this._attachPageListeners(activePage, onLog);
             }
-            await activePage.waitForLoadState('domcontentloaded', { timeout: this.timeoutMs }).catch(() => { });
+            await this._raceAbort(activePage.waitForLoadState('domcontentloaded', { timeout: this.timeoutMs }).catch(() => { }), isCancelled, abortSignal);
 
             // Pasos 2-5: Login con CUIT/Clave CIT y continuar hasta menú
             await this._completarLoginYMenuDesdeSSO(activePage, { onProgress, useHumanSim, isCancelled, onLog });
 
             return { browser, context, activePage };
         } catch (err) {
-            if (context) await context.close().catch(() => { });
-            if (browser) await browser.close().catch(() => { });
+            await this.forceCloseBrowser({ browser, context }, { onLog }).catch(() => { });
             onBrowserStarted?.({ browser: null, context: null });
             throw err;
+        } finally {
+            this._setActiveCancellation(null, null);
         }
+    }
+
+    /**
+     * Recicla la pestaña activa dentro del mismo BrowserContext (conservando cookies ARBA)
+     * para liberar memoria DOM acumulada en lotes largos de muchos remitos.
+     */
+    async reciclarPaginaEnSesion(session, { humanSimulation, isCancelled = null, abortSignal = null, onLog = null } = {}) {
+        if (!session || !session.context) return session;
+        const prevSignal = this._activeAbortSignal;
+        const prevCheck = this._activeCancelCheck;
+        this._setActiveCancellation(isCancelled, abortSignal);
+
+        const oldPage = session.activePage;
+        try {
+            this._checkCancelled(isCancelled, abortSignal);
+            const newPage = await session.context.newPage();
+            newPage.setDefaultTimeout(this.timeoutMs);
+            this._attachPageListeners(newPage, onLog);
+
+            await this._raceAbort(newPage.goto('https://cot.arba.gov.ar/TransporteBienes/CodigoTrasladoMercaderiasMenu.do', {
+                waitUntil: 'domcontentloaded',
+                timeout: this.timeoutMs
+            }), isCancelled, abortSignal).catch(() => { });
+
+            const currentUrl = newPage.url();
+            const isSsoLogin = /sso\.arba\.gov\.ar/i.test(currentUrl) ||
+                await newPage.locator(this.selectors.loginCuit).first().isVisible().catch(() => false);
+            if (isSsoLogin) {
+                this._emitLog(onLog, 'warn', 'Sesión ARBA expirada durante reciclado de pestaña; re-autenticando...');
+                const useHumanSim = typeof humanSimulation === 'boolean' ? humanSimulation : this.humanSimulation;
+                await this._completarLoginYMenuDesdeSSO(newPage, { onProgress: null, useHumanSim, isCancelled, onLog });
+            }
+
+            session.activePage = newPage;
+            if (oldPage && !oldPage.isClosed()) {
+                await oldPage.close().catch(() => { });
+            }
+            this._emitLog(onLog, 'info', 'Pestaña del navegador reciclada para liberar memoria DOM manteniendo sesión ARBA.');
+            return session;
+        } finally {
+            this._setActiveCancellation(prevCheck, prevSignal);
+        }
+    }
+
+    /**
+     * Cierra de forma forzada y acotada página, contexto, navegador y proceso hijo Chromium para evitar procesos huérfanos.
+     */
+    async forceCloseBrowser(sessionOrHandles, { onLog = null, timeoutMs = 4000 } = {}) {
+        if (!sessionOrHandles) return { closed: true, killedPid: null };
+        const { activePage = null, context = null, browser = null } = sessionOrHandles;
+        const browserProc = typeof browser?.process === 'function' ? browser.process() : null;
+        const pid = browserProc?.pid || null;
+
+        const withTimeout = (promise) => Promise.race([
+            Promise.resolve(promise).catch(() => { }),
+            new Promise((resolve) => {
+                const t = setTimeout(resolve, timeoutMs);
+                if (typeof t.unref === 'function') t.unref();
+            })
+        ]);
+
+        if (activePage && typeof activePage.close === 'function') {
+            await withTimeout(activePage.close());
+        }
+        if (context && typeof context.close === 'function') {
+            await withTimeout(context.close());
+        }
+        if (browser && typeof browser.close === 'function') {
+            await withTimeout(browser.close());
+        }
+
+        let killedPid = null;
+        if (pid) {
+            try {
+                process.kill(pid, 0);
+                // El proceso sigue vivo tras close(); forzar terminación para evitar huérfanos
+                try {
+                    if (typeof browserProc.kill === 'function') {
+                        browserProc.kill('SIGKILL');
+                    } else {
+                        process.kill(pid, 'SIGKILL');
+                    }
+                    killedPid = pid;
+                    this._emitLog(onLog, 'warn', `Proceso Chromium huérfano terminado forzadamente (PID ${pid}).`);
+                } catch (_) {
+                    // Fallback para plataformas Windows si SIGKILL falla
+                    try {
+                        process.kill(pid);
+                        killedPid = pid;
+                    } catch (__) { }
+                }
+            } catch (_) {
+                // ESRCH: ya finalizó limpiamente
+            }
+        }
+
+        return { closed: true, killedPid };
     }
 
     /**
      * Procesa un remito reutilizando una sesión ARBA ya abierta (Paso 11 multi-remito: vuelve a #cmenu > li:nth-child(1) > a).
      */
-    async procesarRemitoEnSesion(session, { remito, cabecera, destinatario = null, productos = [], transporte, onProgress, humanSimulation, isCancelled = null, onLog = null }) {
+    async procesarRemitoEnSesion(session, { remito, cabecera, destinatario = null, productos = [], transporte, onProgress, humanSimulation, isCancelled = null, abortSignal = null, onConfirmStateChange = null, onLog = null }) {
         const useHumanSim = typeof humanSimulation === 'boolean' ? humanSimulation : this.humanSimulation;
         const payloadCOT = this._construirPayloadCOT({ cabecera, productos, transporte });
         const archivoGenerado = this.arbaService.generarArchivoCOT(payloadCOT);
 
         if (this.cotMode === 'HTTP_TXT') {
-            this._checkCancelled(isCancelled);
+            this._checkCancelled(isCancelled, abortSignal);
             onProgress?.(`Enviando archivo COT por HTTP a ARBA para remito ${remito.comprobante}...`, 70);
             const resultado = await this.arbaService.enviarCOT(archivoGenerado.contenido, archivoGenerado.nombreArchivo);
             return {
@@ -2400,6 +2645,7 @@ class ArbaPlaywrightService {
             throw new Error('La sesión activa de Playwright en ARBA no está disponible.');
         }
 
+        this._setActiveCancellation(isCancelled, abortSignal);
         try {
             const resultadoWeb = await this._ejecutarFormularioRemitoEnSesion(
                 session.activePage,
@@ -2407,7 +2653,8 @@ class ArbaPlaywrightService {
                 onProgress,
                 useHumanSim,
                 isCancelled,
-                onLog
+                onLog,
+                { abortSignal, onConfirmStateChange }
             );
 
             return {
@@ -2417,17 +2664,21 @@ class ArbaPlaywrightService {
                 humanSimulationUsed: useHumanSim
             };
         } catch (error) {
-            const wasCancelled = error.code === 'JOB_CANCELLED' || (typeof isCancelled === 'function' && isCancelled());
+            const wasCancelled = error.code === 'JOB_CANCELLED' || abortSignal?.aborted || (typeof isCancelled === 'function' && isCancelled());
             if (wasCancelled) {
                 console.warn(`[ArbaPlaywright] Remito ${remito.comprobante} cancelado inmediatamente por el usuario.`);
                 return {
                     cancelled: true,
+                    uncertain: Boolean(error.uncertain || error.requiresVerification),
+                    requiresVerification: Boolean(error.requiresVerification || error.uncertain),
                     success: false,
                     nroCOT: null,
                     errores: [
                         {
-                            codigo: 'JOB_CANCELLED',
-                            descripcion: 'Proceso cancelado por el usuario.',
+                            codigo: error.uncertain ? 'JOB_CANCELLED_UNCERTAIN' : 'JOB_CANCELLED',
+                            descripcion: error.uncertain
+                                ? 'Cancelado durante confirmación final ARBA: requiere verificación manual en ARBA.'
+                                : 'Proceso cancelado por el usuario.',
                             tipo: 'CANCELADO'
                         }
                     ],
@@ -2452,6 +2703,8 @@ class ArbaPlaywrightService {
                 archivo: archivoGenerado,
                 humanSimulationUsed: useHumanSim
             };
+        } finally {
+            this._setActiveCancellation(null, null);
         }
     }
 
