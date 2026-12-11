@@ -6,7 +6,11 @@
   "scripts": {
     "start": "node --use-system-ca index.js",
     "dev": "nodemon --use-system-ca index.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "worker": "node --use-system-ca worker/index.js",
+    "test:unit": "node --test tests/jobRepository.test.js tests/workerLifecycle.test.js",
+    "test:integration": "node --test tests/jobsApi.test.js",
+    "test:cancel": "node --test tests/cancellation.functional.test.js",
+    "test": "node --test tests/*.test.js"
   },
   "keywords": [],
   "author": "",

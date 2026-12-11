@@ -7,8 +7,16 @@
     "dev": "concurrently \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
     "install-all": "npm install && npm install --prefix server && npm install --prefix client --include=dev",
     "server": "npm run dev --prefix server",
+    "worker": "npm run worker --prefix server",
     "client": "npm run dev --prefix client",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "npm run build --prefix client",
+    "lint": "node scripts/lint-check.js",
+    "test:unit": "npm run test:unit --prefix server",
+    "test:integration": "npm run test:integration --prefix server",
+    "test:cancel": "npm run test:cancel --prefix server",
+    "test": "npm test --prefix server",
+    "check:secrets": "node scripts/check-secrets.js",
+    "precommit": "node scripts/pre-commit-check.js"
   },
   "dependencies": {
     "@netlify/blobs": "^11.1.12",

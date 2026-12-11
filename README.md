@@ -29,15 +29,13 @@ Cuando un camión deja de estar disponible (avería mecánica, falla en cámara 
    - Resuelve el domicilio de entrega (`Tipo: 2`) desde `GET /api/cliente/{codigo}` + `GET /api/localidad/{codigo}` con tabla de mapeo de las 24 provincias Finnegans -> ARBA, separando calle y altura, y automatiza en ARBA la carga completa de destinatario, todos los ítems de productos, la documentación respaldatoria (`REMITO R`, prefijo/número, fecha e importe) y el avance hasta `PreConfirmacion.do` (y confirmación definitiva si `ARBA_FINAL_CONFIRM_ENABLED=true`, aguardando la transición real hacia `SaveCodigo.do`). Para lotes de múltiples remitos, reutiliza la sesión iniciada volviendo a `#cmenu > li:nth-child(1) > a` (con recuperación automática vía SSO si la sesión caducó), sincroniza la carga real de DOM/scripts/AJAX en cada pantalla, registra cualquier diálogo JS nativo en el log y cierra sesión limpiamente al finalizar.
    - Al finalizar (o al cancelar), genera y envía un **email HTML con el resumen completo** (incluyendo el punto de cancelación y detalle de remitos procesados/cancelados/omitidos) junto con un **archivo `.txt` adjunto con el log completo generado en memoria** (sin uso de disco local, compatible con despliegues serverless) a las casillas configuradas en `ALERTA_EMAIL_DESTINO` y al operador corporativo logueado.
 
-## Despliegue en Netlify (Background Functions + Blobs + Chromium Serverless)
+## Arquitectura Desacoplada (Frontend Netlify + Backend Persistente API/Worker + MySQL)
 
-La aplicación utiliza una **arquitectura dual automática**:
-- **En desarrollo local (Windows)**: utiliza `Map` en memoria y `setImmediate`, lanzando Chrome local vía `playwright-core` (admite Modo Supervisor visible y segundo plano headless).
-- **En Netlify (`NETLIFY=true`)**:
-  - `POST /api/cot/regenerar-lote` registra el estado inicial del lote en **Netlify Blobs** (`@netlify/blobs`, con consistencia fuerte) y despacha la Background Function **`/.netlify/functions/cot-worker-background`** (hasta 15 minutos de ejecución continua), autenticada internamente mediante `INTERNAL_WORKER_SECRET` (`x-internal-worker-secret`).
-  - El worker actualiza el progreso de forma throttled en `job:<jobId>` y consulta periódicamente `cancel:<jobId>` (clave separada para evitar condiciones de carrera si el usuario presiona **Cancelar Proceso**).
-  - `ArbaPlaywrightService` cambia automáticamente a **`@sparticuz/chromium-min`** (`ARBA_CHROMIUM_PACK_URL`), fuerza `headless: true` y bloquea fuentes, media y widget de chat (`msj.arba.gov.ar`) para mantener bajo el consumo de memoria RAM.
-  - Los entrypoints viven en `server/functions/` (`netlify-handler.js` y `cot-worker-background.js`) usando **Netlify Functions v2** (`export default` con Web `Request`/`Response` y salida CJS para trazado NFT), lo que elimina el límite legado de 4 KB de variables de entorno de AWS Lambda, empaqueta `node_modules` correctamente vía `@vercel/nft` e integra `@netlify/blobs`.
+La solución soporta un **backend persistente independiente (API + Worker Playwright)** sobre **MySQL 5.6+** (esquema independiente `dy_cot_automation`) para ejecutar lotes de 30+ remitos sin el límite de 15 minutos de Netlify Background Functions:
+
+- **API (`server/index.js` + `server/routes/jobs.js`)**: crea trabajos en estado `pending`, valida duplicados activos, consulta progreso/resultados individuales, entrega logs cronológicos paginados (`/api/jobs/:jobId/logs`), solicita cancelación cooperativa (`/api/jobs/:jobId/cancel`) y reintenta solo ítems elegibles (`/api/jobs/:jobId/retry`). Protegida con JWT Microsoft Entra ID, CORS restringido (`CORS_ALLOWED_ORIGINS`) y verificación de propietario/admin (`COT_ADMIN_EMAILS`).
+- **Worker (`server/worker/index.js` + `server/worker/cotWorker.js`)**: proceso persistente desacoplado que recupera trabajos huérfanos al iniciar (sin re-ejecutar remitos previos para evitar duplicación de COT), mantiene *heartbeat* periódico, recicla pestañas del navegador cada `ARBA_RECYCLE_PAGE_EVERY` remitos para contener memoria RAM, aplica timeout individual (`ARBA_REMITO_TIMEOUT_MS`), aborta operaciones Finnegans/Playwright mediante `AbortController` ante cancelación y garantiza el cierre sin procesos Chromium huérfanos (`forceCloseBrowser`).
+- **Compatibilidad heredada (Netlify)**: se mantienen `server/functions/` y `/api/cot/*` como compatibilidad transitoria durante la migración.
 
 ## Seguridad y Autenticación
 
@@ -130,6 +128,11 @@ npm run install-all
 | `NETLIFY_WORKER_BASE_URL`, `NETLIFY_WORKER_DISPATCH_TIMEOUT_MS` | URL base opcional y timeout de despacho (ms) de la Background Function | _(auto)_ / `15000` |
 | `COT_JOB_PROGRESS_PERSIST_MS`, `COT_JOB_CANCEL_POLL_MS`, `COT_JOB_RETENTION_MS` | Throttling de escritura de progreso, polling de cancelación en worker y retención en memoria (ms) | `1500`, `1500`, `7200000` |
 | `ARBA_PLAYWRIGHT_SERVERLESS`, `ARBA_CHROMIUM_PACK_URL`, `ARBA_BLOCK_NON_ESSENTIAL_ASSETS` | Chromium serverless (`@sparticuz/chromium-min`), URL del pack `.tar` y bloqueo de assets no esenciales | `false`, `.../v158.0.0-pack.x64.tar`, `false` (local) / `true` (Netlify) |
+| `COT_JOB_STORE_DRIVER` | Driver para `/api/jobs` y worker (`mysql` o `memory`; vacío = `mysql` si `COT_DB_HOST` tiene valor) | `mysql` |
+| `COT_DB_HOST`, `COT_DB_PORT`, `COT_DB_NAME`, `COT_DB_USER`, `COT_DB_PASSWORD` | Conexión al esquema dedicado MySQL (`dy_cot_automation`) | `donyeyo-mysql-prod`, `3306`, `dy_cot_automation` |
+| `COT_WORKER_ID`, `COT_WORKER_POLL_MS`, `COT_WORKER_HEARTBEAT_MS`, `COT_WORKER_CANCEL_POLL_MS`, `COT_JOB_STALE_MS` | Identificador, polling de cola, heartbeat, polling de cancelación y umbral stale (ms) | `worker-1`, `2000`, `10000`, `1000`, `90000` |
+| `ARBA_REMITO_TIMEOUT_MS`, `ARBA_RECYCLE_PAGE_EVERY` | Timeout individual por remito (ms) y reciclado periódico de pestaña Chromium | `300000`, `5` |
+| `CORS_ALLOWED_ORIGINS`, `COT_ADMIN_EMAILS` | Orígenes CORS autorizados y lista de emails administradores de jobs (coma) | `https://dy-cot.netlify.app` |
 
 #### Client (`client/.env`)
 
@@ -155,6 +158,17 @@ npm run server
 
 # Solo client
 npm run client
+
+# Solo worker persistente COT (en terminal separada cuando COT_JOB_STORE_DRIVER=mysql o memoria compartida)
+npm run worker
+
+# Validación completa pre-commit (lint + tests + build + anti-secretos)
+npm run precommit
+
+# Suites individuales de prueba
+npm run test:unit
+npm run test:integration
+npm run test:cancel
 ```
 
 ## Estructura del Proyecto
@@ -198,7 +212,16 @@ dy_finnegans_addons/
 - `GET /api/finnegans/hojas-ruta/rango?dias=X` — Hojas de ruta por rango de días
 - `GET /api/finnegans/hojas-ruta/:id/remitos` — Remitos vinculados a una hoja de ruta
 
-### COT (requiere JWT + permiso `COT_AUTHORIZED_EMAILS`)
+### Trabajos Persistentes `/api/jobs` y Healthcheck (requiere JWT + `COT_AUTHORIZED_EMAILS`)
+- `GET /api/health` — Salud de la API y conectividad MySQL (público para Docker/proxy healthcheck)
+- `POST /api/jobs` — Crea un trabajo `pending` en BD para ser tomado por el worker (bloquea duplicados activos con `409`)
+- `GET /api/jobs` — Lista trabajos recientes del usuario (o todos si figura en `COT_ADMIN_EMAILS`)
+- `GET /api/jobs/:jobId` — Estado, métricas y resultados individuales por remito
+- `GET /api/jobs/:jobId/logs?afterId=0&limit=500` — Logs cronológicos incrementales persistidos en BD
+- `POST /api/jobs/:jobId/cancel` — Cancela de forma real y cooperativa (cierra Playwright y marca pendientes como `skipped`)
+- `POST /api/jobs/:jobId/retry` — Genera un nuevo trabajo solo con los remitos fallidos/cancelados elegibles
+
+### COT Legado (Netlify Background Functions)
 - `POST /api/cot/regenerar-lote` — Inicia el proceso cíclico en segundo plano (Playwright + resumen por email) y devuelve `jobId`
 - `POST /api/cot/regenerar-lote/:jobId/cancelar` — Cancela inmediatamente un proceso en ejecución y envía el resumen por email
 - `GET /api/cot/regenerar-lote/:jobId` — Consulta el progreso en tiempo real y resultados acumulados del lote
