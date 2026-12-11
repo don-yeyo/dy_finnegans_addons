@@ -6,6 +6,8 @@ const rateLimit = require('express-rate-limit');
 const tls = require('tls');
 require('dotenv').config();
 
+const { getJobRepository, resolveRepositoryDriver } = require('./repositories/jobRepository');
+
 // Cargar certificados raíz del sistema operativo (necesario detrás de proxies corporativos/antivirus)
 try {
     if (typeof tls.setDefaultCACertificates === 'function' && typeof tls.getCACertificates === 'function') {
@@ -37,7 +39,36 @@ const limiter = rateLimit({
 
 // Middleware
 app.use(helmet());
-app.use(cors());
+
+const buildCorsOriginValidator = () => {
+    const raw = String(process.env.CORS_ALLOWED_ORIGINS || '').trim();
+    const configured = raw
+        .split(',')
+        .map(s => s.trim().replace(/\/+$/, ''))
+        .filter(Boolean);
+
+    return (origin, callback) => {
+        // Permitir peticiones server-to-server, curl o healthchecks sin Origin
+        if (!origin) return callback(null, true);
+        const cleanOrigin = String(origin).trim().replace(/\/+$/, '');
+
+        if (configured.includes(cleanOrigin)) {
+            return callback(null, true);
+        }
+
+        const isDev = process.env.NODE_ENV !== 'production';
+        if (isDev && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleanOrigin)) {
+            return callback(null, true);
+        }
+
+        return callback(new Error(`Origen no permitido por CORS: ${origin}`));
+    };
+};
+
+app.use(cors({
+    origin: buildCorsOriginValidator(),
+    credentials: true
+}));
 app.use(morgan('dev'));
 
 // Límite de carga útil HTTP de 2MB
@@ -84,10 +115,36 @@ app.use('/api', limiter);
 // Routes
 const finnegansRoutes = require('./routes/finnegans');
 const cotRoutes = require('./routes/cot');
+const jobsRoutes = require('./routes/jobs');
 const systemRoutes = require('./routes/system');
+
+app.get('/api/health', async (req, res) => {
+    try {
+        const repo = getJobRepository();
+        const health = await repo.healthCheck();
+        res.json({
+            status: 'ok',
+            service: 'dy-cot-api',
+            driver: health?.driver || resolveRepositoryDriver(),
+            dbOk: Boolean(health?.ok),
+            timestamp: new Date().toISOString()
+        });
+    } catch (err) {
+        console.error('[Health] Error en verificación de salud:', err.message);
+        res.status(503).json({
+            status: 'error',
+            service: 'dy-cot-api',
+            driver: resolveRepositoryDriver(),
+            dbOk: false,
+            error: 'Base de datos no disponible.',
+            timestamp: new Date().toISOString()
+        });
+    }
+});
 
 app.use('/api/finnegans', finnegansRoutes);
 app.use('/api/cot', cotRoutes);
+app.use('/api/jobs', jobsRoutes);
 app.use('/api/system', systemRoutes);
 
 app.get('/', (req, res) => {
@@ -96,15 +153,27 @@ app.get('/', (req, res) => {
 
 // Error handling
 app.use((err, req, res, next) => {
+    if (err && String(err.message || '').startsWith('Origen no permitido por CORS')) {
+        return res.status(403).json({ error: 'Origen no autorizado por política CORS.' });
+    }
     console.error(err.stack);
     res.status(500).json({ error: 'Error interno del servidor.' });
 });
 
 // Iniciar el servidor únicamente en ejecución directa fuera de entorno serverless
 if (require.main === module && process.env.NETLIFY !== 'true') {
-    app.listen(PORT, () => {
-        console.log(`[Finnegans Addons] v1.0.4 - Server running on port ${PORT}`);
-    });
+    (async () => {
+        try {
+            const repo = getJobRepository();
+            await repo.init();
+            console.log(`[API] Persistencia inicializada (driver=${resolveRepositoryDriver()}).`);
+        } catch (initErr) {
+            console.error('[API] Error inicializando repositorio de trabajos:', initErr.message);
+        }
+        app.listen(PORT, () => {
+            console.log(`[Finnegans Addons] v1.1.0 - Server running on port ${PORT}`);
+        });
+    })();
 }
 
 module.exports = app;

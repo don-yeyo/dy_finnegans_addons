@@ -4,6 +4,7 @@ const ArbaService = require('../services/arbaService');
 const FinnegansService = require('../services/finnegansService');
 const MailerService = require('../services/mailerService');
 const jobStore = require('../services/jobStoreService');
+const { validarDatosTransporte } = require('../utils/cotValidation');
 
 const arba = new ArbaService();
 const finnegans = new FinnegansService();
@@ -92,31 +93,10 @@ function _createMemoryLogger(timeZone = process.env.ARBA_TIMEZONE || 'America/Ar
 }
 
 /**
- * Valida los datos obligatorios de vehículo y transportista.
+ * Valida los datos obligatorios de vehículo y transportista (delegado en helper compartido).
  */
 function _validarDatosTransporte(transporte = {}) {
-    const errores = [];
-    const cuit = String(transporte.cuitTransportista || '').replace(/\D/g, '');
-    const razonSocial = String(transporte.razonSocialTransportista || '').trim();
-    const patente = String(transporte.patente || '').toUpperCase().trim();
-    const patenteAcoplado = String(transporte.patenteAcoplado || '').toUpperCase().trim();
-    const fechaPartida = String(transporte.fechaPartida || '').trim();
-    const horaPartida = String(transporte.horaPartida || '').trim();
-
-    if (!razonSocial) errores.push('Transportista obligatorio');
-    if (cuit.length !== 11) errores.push('CUIT del Transportista debe tener 11 dígitos');
-    if (!patente || !/^[A-Z0-9]{6,7}$/.test(patente)) errores.push('Patente Camión inválida (6 o 7 caracteres alfanuméricos)');
-    if (patenteAcoplado && !/^[A-Z0-9]{6,7}$/.test(patenteAcoplado)) errores.push('Patente Acoplado inválida (6 o 7 caracteres alfanuméricos)');
-    if (!fechaPartida || !/^\d{4}-\d{2}-\d{2}$/.test(fechaPartida)) errores.push('Fecha de Partida inválida');
-    if (!/^\d{4}$/.test(horaPartida)) {
-        errores.push('Hora de Partida inválida (formato HHmm)');
-    } else {
-        const hh = parseInt(horaPartida.substring(0, 2), 10);
-        const mm = parseInt(horaPartida.substring(2, 4), 10);
-        if (hh > 23 || mm > 59) errores.push('Hora de Partida fuera de rango (0000 a 2359)');
-    }
-
-    return errores;
+    return validarDatosTransporte(transporte);
 }
 
 /**
