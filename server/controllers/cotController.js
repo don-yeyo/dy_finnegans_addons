@@ -233,7 +233,7 @@ async function ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, trans
         logger.append('info', `Hoja de Ruta: ${hojaRuta?.DOCNROINTERNO || hojaRuta?.docNroInternal || '-'} | Viaje: ${hojaRuta?.VIAJE || '-'}`);
         logger.append('info', `Transporte: ${transporte?.razonSocialTransportista || '-'} (CUIT: ${transporte?.cuitTransportista || '-'}) | Patente: ${transporte?.patente || '-'} | Acoplado: ${transporte?.patenteAcoplado || 'N/A'} | Salida: ${transporte?.fechaPartida || '-'} ${transporte?.horaPartida || '-'}`);
         logger.append('info', `Remitos seleccionados (${total}): ${remitos.map(r => r.comprobante || r.docNroInt || r.id).join(', ')}`);
-        logger.append('info', `Config ARBA: mode=${arbaPlaywright.cotMode} supervisor=${arbaPlaywright.supervisorMode} finalConfirm=${arbaPlaywright.finalConfirmEnabled} maxTabla=${arbaPlaywright.maxProductosTabla} agruparExcedente=${arbaPlaywright.agruparProductosExcedente}`);
+        logger.append('info', `Config ARBA: mode=${arbaPlaywright.cotMode} supervisor=${arbaPlaywright.supervisorMode} finalConfirm=${arbaPlaywright.finalConfirmEnabled} maxTabla=${arbaPlaywright.maxProductosTabla} agruparExcedente=${arbaPlaywright.agruparProductosExcedente} agruparSiempre=${arbaPlaywright.agruparProductosSiempre}`);
 
         if (isPersistent) {
             await syncCancelSignal();
@@ -317,10 +317,12 @@ async function ejecutarJobRegeneracion(jobId, usuarioEjecutor, { hojaRuta, trans
                 logger.append('info', `Remito ${remitoLabel}: ${productos.length} ítem(s) en Finnegans | Destinatario CUIT=${destinatario?.cuit || '-'} Prov=${destinatario?.provinciaArbaCode || '-'} Loc="${destinatario?.localidadNombre || '-'}" Calle="${destinatario?.calle || '-'} ${destinatario?.numero || ''}"`);
 
                 let productosParaArba = productos;
-                if (productos.length > arbaPlaywright.maxProductosTabla && arbaPlaywright.agruparProductosExcedente) {
+                if (arbaPlaywright.shouldAgruparProductos(productos.length)) {
                     logger.append(
-                        'warn',
-                        `Remito ${remitoLabel}: ${productos.length} ítems superan límite ARBA (${arbaPlaywright.maxProductosTabla}). Consultando ProductoFamiliaCodigo en Finnegans para agrupamiento escalonado...`
+                        arbaPlaywright.agruparProductosSiempre ? 'info' : 'warn',
+                        arbaPlaywright.agruparProductosSiempre
+                            ? `Remito ${remitoLabel}: ARBA_AGRUPAR_PRODUCTOS_SIEMPRE=true (${productos.length} ítems). Consultando ProductoFamiliaCodigo en Finnegans para agrupar por rubro...`
+                            : `Remito ${remitoLabel}: ${productos.length} ítems superan límite ARBA (${arbaPlaywright.maxProductosTabla}). Consultando ProductoFamiliaCodigo en Finnegans para agrupamiento escalonado...`
                     );
                     productosParaArba = await finnegans.enriquecerFamiliasProductos(productos, logger.append);
                 }

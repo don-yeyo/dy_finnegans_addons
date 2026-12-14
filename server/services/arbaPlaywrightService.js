@@ -31,6 +31,7 @@ class ArbaPlaywrightService {
         this.maxProductosTabla = parseInt(process.env.ARBA_MAX_PRODUCTOS_TABLA, 10) || 30;
         this.productoAgregarRetries = Math.max(1, parseInt(process.env.ARBA_PRODUCTO_AGREGAR_RETRIES, 10) || 2);
         this.agruparProductosExcedente = process.env.ARBA_AGRUPAR_PRODUCTOS_EXCEDENTE !== 'false';
+        this.agruparProductosSiempre = process.env.ARBA_AGRUPAR_PRODUCTOS_SIEMPRE === 'true';
         this.reglasAgrupamientoFamilias = this._parseReglasAgrupamientoFamilias(process.env.ARBA_AGRUPAMIENTO_FAMILIAS_JSON);
         this.headless = this.isServerless ? true : (this.supervisorMode ? false : (process.env.ARBA_PLAYWRIGHT_HEADLESS !== 'false'));
         this.chromiumPackUrl = (
@@ -464,12 +465,31 @@ class ArbaPlaywrightService {
     }
 
     /**
-     * Agrupa ítems de forma escalonada por familia de producto (ProductoFamiliaCodigo) únicamente cuando
-     * items.length supera ARBA_MAX_PRODUCTOS_TABLA, deteniéndose tan pronto como filas <= límite.
+     * Determina si corresponde consultar familias y consolidar los ítems del remito antes de cargar en ARBA.
      */
-    _agruparProductosEscalonadoPorFamilia(items = [], onLog = null) {
+    shouldAgruparProductos(cantidadItems = 0, agruparSiempreOverride = undefined) {
+        const total = Number(cantidadItems) || 0;
+        const siempre = typeof agruparSiempreOverride === 'boolean'
+            ? agruparSiempreOverride
+            : this.agruparProductosSiempre;
+
+        if (siempre) {
+            return total > 1;
+        }
+        return Boolean(this.agruparProductosExcedente && total > this.maxProductosTabla);
+    }
+
+    /**
+     * Agrupa ítems por familia/rubro de producto (ProductoFamiliaCodigo):
+     * - Si agruparSiempre=true, consolida todas las familias configuradas para minimizar filas en ARBA.
+     * - Si agruparSiempre=false, se ejecuta escalonadamente solo al superar ARBA_MAX_PRODUCTOS_TABLA y frena al bajar al límite.
+     */
+    _agruparProductosEscalonadoPorFamilia(items = [], onLog = null, { agruparSiempre = this.agruparProductosSiempre } = {}) {
         const original = Array.isArray(items) ? items.map(it => ({ ...it })) : [];
-        if (original.length <= this.maxProductosTabla) {
+        if (!agruparSiempre && original.length <= this.maxProductosTabla) {
+            return { items: original, applied: false, etapasAplicadas: [] };
+        }
+        if (agruparSiempre && original.length <= 1) {
             return { items: original, applied: false, etapasAplicadas: [] };
         }
 
@@ -478,12 +498,14 @@ class ArbaPlaywrightService {
 
         this._emitLog(
             onLog,
-            'warn',
-            `El remito posee ${listaActual.length} ítems (> límite ARBA de ${this.maxProductosTabla}). Iniciando agrupamiento escalonado por familia de producto...`
+            agruparSiempre ? 'info' : 'warn',
+            agruparSiempre
+                ? `El remito posee ${listaActual.length} ítems y ARBA_AGRUPAR_PRODUCTOS_SIEMPRE=true. Iniciando agrupamiento por familia/rubro de producto...`
+                : `El remito posee ${listaActual.length} ítems (> límite ARBA de ${this.maxProductosTabla}). Iniciando agrupamiento escalonado por familia de producto...`
         );
 
         for (let stageIdx = 0; stageIdx < this.reglasAgrupamientoFamilias.length; stageIdx++) {
-            if (listaActual.length <= this.maxProductosTabla) {
+            if (!agruparSiempre && listaActual.length <= this.maxProductosTabla) {
                 break;
             }
 
@@ -617,7 +639,13 @@ class ArbaPlaywrightService {
             index: idx + 1
         }));
 
-        if (etapasAplicadas.length > 0 && listaActual.length <= this.maxProductosTabla) {
+        if (etapasAplicadas.length > 0 && agruparSiempre) {
+            this._emitLog(
+                onLog,
+                'info',
+                `Agrupamiento por rubro finalizado: ${original.length} -> ${listaActual.length} fila(s).`
+            );
+        } else if (etapasAplicadas.length > 0 && listaActual.length <= this.maxProductosTabla) {
             this._emitLog(
                 onLog,
                 'info',
@@ -1535,8 +1563,10 @@ class ArbaPlaywrightService {
 
             let groupedApplied = false;
             let etapasAgrupamiento = [];
-            if (items.length > this.maxProductosTabla && this.agruparProductosExcedente) {
-                const resAgrup = this._agruparProductosEscalonadoPorFamilia(items, onLog);
+            if (this.shouldAgruparProductos(items.length)) {
+                const resAgrup = this._agruparProductosEscalonadoPorFamilia(items, onLog, {
+                    agruparSiempre: this.agruparProductosSiempre
+                });
                 items = resAgrup.items;
                 groupedApplied = resAgrup.applied;
                 etapasAgrupamiento = resAgrup.etapasAplicadas;

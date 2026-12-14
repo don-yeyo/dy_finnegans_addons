@@ -378,11 +378,20 @@ class CotWorker {
                     ]);
 
                     let productosParaArba = productos;
-                    if (productos.length > arbaPlaywright.maxProductosTabla && arbaPlaywright.agruparProductosExcedente) {
+                    const debeAgrupar = typeof arbaPlaywright.shouldAgruparProductos === 'function'
+                        ? arbaPlaywright.shouldAgruparProductos(productos.length)
+                        : (arbaPlaywright.agruparProductosSiempre
+                            ? productos.length > 1
+                            : (productos.length > arbaPlaywright.maxProductosTabla && arbaPlaywright.agruparProductosExcedente));
+
+                    if (debeAgrupar) {
+                        const porSiempre = Boolean(arbaPlaywright.agruparProductosSiempre);
                         await appendLog(
-                            'WARNING',
+                            porSiempre ? 'INFO' : 'WARNING',
                             `ITEM_${i + 1}`,
-                            `Remito ${remitoLabel}: ${productos.length} ítems superan límite ARBA (${arbaPlaywright.maxProductosTabla}); agrupando por familia...`,
+                            porSiempre
+                                ? `Remito ${remitoLabel}: ARBA_AGRUPAR_PRODUCTOS_SIEMPRE=true (${productos.length} ítems). Consultando rubros en Finnegans para agrupar...`
+                                : `Remito ${remitoLabel}: ${productos.length} ítems superan límite ARBA (${arbaPlaywright.maxProductosTabla}); agrupando por familia...`,
                             item.id
                         );
                         productosParaArba = await finnegans.enriquecerFamiliasProductos(
