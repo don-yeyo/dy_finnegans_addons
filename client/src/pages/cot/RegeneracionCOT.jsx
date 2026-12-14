@@ -2,12 +2,14 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Card, Input, Switch } from '../../components/FormElements';
 import { Button } from '../../components/Button';
 import Modal from '../../components/Modal';
-import { FinnegansService, COTService } from '../../services/api';
+import JobLogPanel from '../../components/JobLogPanel';
+import { FinnegansService, JobsService } from '../../services/api';
+import { formatJobStatusLabel, formatItemStatusLabel } from '../../utils/jobLogReport';
 import {
     Search, ArrowLeft, ArrowRight, RefreshCcw, Send,
     Truck, FileText, CheckCircle, AlertCircle, Package, MapPin,
     Calendar, User, Mail, CheckSquare, Square, ExternalLink,
-    ChevronDown, ChevronUp, XCircle, List
+    ChevronDown, ChevronUp, XCircle, List, Clock, AlertTriangle
 } from 'lucide-react';
 
 const STEPS = [
@@ -43,7 +45,11 @@ const getDefaultDepartureDateTime = (offsetHours = DEFAULT_DEPARTURE_OFFSET_HOUR
 
 const STORAGE_KEY_PATENTES_CAMION = 'dy_cot_patentes_camion';
 const STORAGE_KEY_PATENTES_ACOPLADO = 'dy_cot_patentes_acoplado';
+const STORAGE_KEY_ACTIVE_JOB = 'dy_cot_active_job_id';
 const MAX_PATENTES_HISTORY = 20;
+
+const ACTIVE_JOB_STATUSES = new Set(['pending', 'running', 'cancelling']);
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'completed_with_errors', 'failed', 'cancelled', 'error']);
 
 const loadPatentesHistory = (storageKey) => {
     try {
@@ -116,11 +122,15 @@ const RegeneracionCOT = () => {
     const transportistaReqRef = useRef(0);
     const nroRemitoInputRef = useRef(null);
 
-    // Paso 3: Proceso en segundo plano, barra de progreso y cancelación
+    // Paso 3: Proceso en segundo plano, barra de progreso, resultados individuales, logs y cancelación
     const [startingJob, setStartingJob] = useState(false);
     const [cancellingJob, setCancellingJob] = useState(false);
+    const [retryingJob, setRetryingJob] = useState(false);
     const [jobState, setJobState] = useState(null);
+    const [jobLogs, setJobLogs] = useState([]);
     const pollingRef = useRef(null);
+    const lastLogIdRef = useRef(0);
+    const activeJobIdRef = useRef(null);
 
     // Modales auxiliares
     const [showConfirmModal, setShowConfirmModal] = useState(false);
@@ -144,6 +154,55 @@ const RegeneracionCOT = () => {
                 clearInterval(pollingRef.current);
                 pollingRef.current = null;
             }
+        };
+    }, []);
+
+    // Recuperar estado y logs del último job activo tras recargar el navegador
+    useEffect(() => {
+        let savedJobId = null;
+        try {
+            savedJobId = window.localStorage.getItem(STORAGE_KEY_ACTIVE_JOB);
+        } catch (_) {
+            savedJobId = null;
+        }
+        if (!savedJobId) return;
+
+        let cancelledMount = false;
+        (async () => {
+            try {
+                lastLogIdRef.current = 0;
+                const [statusRes, logsRes] = await Promise.all([
+                    JobsService.obtenerJob(savedJobId),
+                    JobsService.obtenerLogs(savedJobId, 0, 500)
+                ]);
+                if (cancelledMount) return;
+
+                const state = statusRes.data;
+                const logs = Array.isArray(logsRes.data?.logs) ? logsRes.data.logs : [];
+                lastLogIdRef.current = logsRes.data?.lastId || (logs.length > 0 ? logs[logs.length - 1].id : 0);
+
+                activeJobIdRef.current = savedJobId;
+                setJobState(state);
+                setJobLogs(logs);
+                setCancellingJob(state.status === 'cancelling');
+                setCurrentStep(2);
+
+                if (ACTIVE_JOB_STATUSES.has(state.status)) {
+                    startJobPolling(savedJobId);
+                }
+            } catch (err) {
+                if (cancelledMount) return;
+                const st = err.response?.status;
+                if (st === 404 || st === 403) {
+                    try {
+                        window.localStorage.removeItem(STORAGE_KEY_ACTIVE_JOB);
+                    } catch (_) { }
+                }
+            }
+        })();
+
+        return () => {
+            cancelledMount = true;
         };
     }, []);
 
@@ -516,7 +575,92 @@ const RegeneracionCOT = () => {
         setShowConfirmModal(true);
     };
 
-    // --- Handlers Paso 3: Lote Playwright + Polling + Cancelación ---
+    // --- Handlers Paso 3: Lote Persistente AWS/Worker + Polling + Logs + Cancelación + Reintento ---
+
+    const fetchJobSnapshotAndLogs = async (jobId) => {
+        const [statusRes, logsRes] = await Promise.all([
+            JobsService.obtenerJob(jobId),
+            JobsService.obtenerLogs(jobId, lastLogIdRef.current, 500)
+        ]);
+
+        if (activeJobIdRef.current && activeJobIdRef.current !== jobId) {
+            return statusRes.data;
+        }
+
+        const state = statusRes.data;
+        const incomingLogs = Array.isArray(logsRes.data?.logs) ? logsRes.data.logs : [];
+        if (incomingLogs.length > 0) {
+            lastLogIdRef.current = logsRes.data?.lastId || incomingLogs[incomingLogs.length - 1].id;
+            setJobLogs(prev => {
+                if (prev.length === 0) return incomingLogs;
+                const seen = new Set(prev.map(l => l.id));
+                const next = incomingLogs.filter(l => !seen.has(l.id));
+                return next.length > 0 ? [...prev, ...next] : prev;
+            });
+        }
+
+        setJobState(state);
+        setCancellingJob(state.status === 'cancelling');
+
+        if (TERMINAL_JOB_STATUSES.has(state.status)) {
+            if (pollingRef.current) {
+                clearInterval(pollingRef.current);
+                pollingRef.current = null;
+            }
+            setCancellingJob(false);
+            // Lectura final de logs por si el worker escribió eventos de cierre tras el último poll
+            try {
+                const tailRes = await JobsService.obtenerLogs(jobId, lastLogIdRef.current, 500);
+                const tailLogs = Array.isArray(tailRes.data?.logs) ? tailRes.data.logs : [];
+                if (tailLogs.length > 0) {
+                    lastLogIdRef.current = tailRes.data?.lastId || tailLogs[tailLogs.length - 1].id;
+                    setJobLogs(prev => {
+                        const seen = new Set(prev.map(l => l.id));
+                        const next = tailLogs.filter(l => !seen.has(l.id));
+                        return next.length > 0 ? [...prev, ...next] : prev;
+                    });
+                }
+            } catch (_) { }
+        }
+
+        return state;
+    };
+
+    const startJobPolling = (jobId) => {
+        if (pollingRef.current) {
+            clearInterval(pollingRef.current);
+            pollingRef.current = null;
+        }
+
+        const pollEstado = async () => {
+            try {
+                await fetchJobSnapshotAndLogs(jobId);
+            } catch (pollErr) {
+                console.error('Error consultando progreso del lote:', pollErr);
+            }
+        };
+
+        pollingRef.current = setInterval(pollEstado, JOB_POLL_INTERVAL_MS);
+    };
+
+    const activateTrackedJob = async (initialState) => {
+        const { jobId } = initialState;
+        activeJobIdRef.current = jobId;
+        lastLogIdRef.current = 0;
+        setJobLogs([]);
+        setJobState(initialState);
+        setCancellingJob(initialState.status === 'cancelling');
+        setCurrentStep(2);
+
+        try {
+            window.localStorage.setItem(STORAGE_KEY_ACTIVE_JOB, jobId);
+        } catch (_) { }
+
+        await fetchJobSnapshotAndLogs(jobId).catch(() => { });
+        if (!TERMINAL_JOB_STATUSES.has(initialState.status)) {
+            startJobPolling(jobId);
+        }
+    };
 
     const iniciarProcesoRegeneracion = async () => {
         setShowConfirmModal(false);
@@ -544,42 +688,8 @@ const RegeneracionCOT = () => {
                 humanSimulation
             };
 
-            const startRes = await COTService.iniciarLote(payload);
-            const { jobId } = startRes.data;
-
-            setJobState({
-                jobId,
-                status: 'running',
-                percent: 2,
-                currentStepDescription: 'Proceso iniciado en segundo plano...',
-                currentRemitoIndex: 0,
-                totalRemitos: selectedRemitos.length,
-                cancelled: false,
-                cancelledAtStep: null,
-                results: [],
-                emailSummary: { sent: false, recipients: [], error: null }
-            });
-            setCurrentStep(2);
-
-            if (pollingRef.current) clearInterval(pollingRef.current);
-
-            const pollEstado = async () => {
-                try {
-                    const statusRes = await COTService.obtenerEstadoLote(jobId);
-                    const state = statusRes.data;
-                    setJobState(state);
-                    if (state.status === 'completed' || state.status === 'cancelled' || state.status === 'error') {
-                        clearInterval(pollingRef.current);
-                        pollingRef.current = null;
-                        setCancellingJob(false);
-                    }
-                } catch (pollErr) {
-                    console.error('Error consultando progreso del lote:', pollErr);
-                }
-            };
-
-            await pollEstado();
-            pollingRef.current = setInterval(pollEstado, JOB_POLL_INTERVAL_MS);
+            const startRes = await JobsService.crearJob(payload);
+            await activateTrackedJob(startRes.data);
         } catch (err) {
             const msg = err.response?.data?.error || 'No se pudo iniciar la regeneración masiva.';
             setError(msg);
@@ -589,12 +699,11 @@ const RegeneracionCOT = () => {
     };
 
     const handleCancelarProceso = async () => {
-        if (!jobState?.jobId || cancellingJob) return;
+        if (!jobState?.jobId || cancellingJob || TERMINAL_JOB_STATUSES.has(jobState.status)) return;
         setCancellingJob(true);
         try {
-            await COTService.cancelarLote(jobState.jobId);
-            const statusRes = await COTService.obtenerEstadoLote(jobState.jobId);
-            setJobState(statusRes.data);
+            await JobsService.cancelarJob(jobState.jobId);
+            await fetchJobSnapshotAndLogs(jobState.jobId);
         } catch (err) {
             console.error('Error solicitando cancelación:', err);
             setAlertModal({
@@ -607,19 +716,45 @@ const RegeneracionCOT = () => {
         }
     };
 
+    const handleReintentarFallidos = async () => {
+        if (!jobState?.jobId || retryingJob) return;
+        setRetryingJob(true);
+        setError('');
+        try {
+            const res = await JobsService.reintentarJob(jobState.jobId);
+            await activateTrackedJob(res.data);
+        } catch (err) {
+            setAlertModal({
+                show: true,
+                title: 'No se pudo reintentar',
+                message: err.response?.data?.error || 'No se pudo crear el trabajo de reintento.',
+                type: 'error'
+            });
+        } finally {
+            setRetryingJob(false);
+        }
+    };
+
     const resetFlow = () => {
         if (pollingRef.current) {
             clearInterval(pollingRef.current);
             pollingRef.current = null;
         }
+        activeJobIdRef.current = null;
+        lastLogIdRef.current = 0;
+        try {
+            window.localStorage.removeItem(STORAGE_KEY_ACTIVE_JOB);
+        } catch (_) { }
         setCurrentStep(0);
         setJobState(null);
+        setJobLogs([]);
         setViajeData(null);
         setSelectedRemitoIds([]);
         setExpandedHojaId(null);
         setRemitoFilter('');
         setNroRemitoInput('');
         setCancellingJob(false);
+        setRetryingJob(false);
         setError('');
         setCotForm(prev => ({
             ...prev,
@@ -634,16 +769,28 @@ const RegeneracionCOT = () => {
         return `$ ${num.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     };
 
-    const isJobRunning = jobState?.status === 'running';
+    const isJobActive = Boolean(jobState && ACTIVE_JOB_STATUSES.has(jobState.status));
+    const isJobCancelling = jobState?.status === 'cancelling';
     const isJobCancelled = jobState?.status === 'cancelled';
+    const isJobFailed = jobState?.status === 'failed' || jobState?.status === 'error';
 
     const jobMetrics = useMemo(() => {
         const results = jobState?.results || [];
+        const total = jobState?.totalRemitos ?? results.length ?? 0;
+        const exitosos = jobState?.successCount ?? results.filter(r => r.status === 'success' || r.success).length;
+        const fallidos = jobState?.errorCount ?? results.filter(r => r.status === 'error').length;
+        const canceladosUOmitidos = jobState?.cancelledCount ?? results.filter(r => r.status === 'cancelled' || r.status === 'skipped').length;
+        const inciertos = jobState?.uncertainCount ?? results.filter(r => r.status === 'uncertain' || r.requiresVerification).length;
+        const procesados = jobState?.processedCount ?? results.filter(r => r.status && r.status !== 'pending' && r.status !== 'processing').length;
+        const reintentables = results.filter(r => r.status === 'error' || r.status === 'cancelled' || r.status === 'skipped').length;
         return {
-            total: results.length || jobState?.totalRemitos || 0,
-            exitosos: results.filter(r => r.success).length,
-            fallidos: results.filter(r => !r.success && r.status !== 'cancelled' && r.status !== 'skipped' && !r.pending).length,
-            canceladosUOmitidos: results.filter(r => r.status === 'cancelled' || r.status === 'skipped').length
+            total,
+            procesados,
+            exitosos,
+            fallidos,
+            canceladosUOmitidos,
+            inciertos,
+            reintentables
         };
     }, [jobState]);
 
@@ -790,7 +937,7 @@ const RegeneracionCOT = () => {
             {/* Stepper */}
             <div className="stepper">
                 {STEPS.map((step, i) => {
-                    const isCompleted = i < currentStep || (i === 2 && jobState && !isJobRunning && jobState.status === 'completed');
+                    const isCompleted = i < currentStep || (i === 2 && jobState && !isJobActive && (jobState.status === 'completed' || jobState.status === 'completed_with_errors'));
                     const isActive = i === currentStep && !isCompleted;
                     return (
                         <React.Fragment key={i}>
@@ -1293,29 +1440,45 @@ const RegeneracionCOT = () => {
             )}
 
             {/* ================================================================= */}
-            {/* PASO 3: BARRA DE PROGRESO (SIN GRILLA) + BOTÓN CANCELAR + EMAIL   */}
+            {/* PASO 3: BARRA DE PROGRESO + LOG DETALLADO + RESULTADOS + CANCELAR */}
             {/* ================================================================= */}
             {currentStep === 2 && jobState && (
                 <Card>
                     <div className="dy-progress-wrapper">
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                             <strong style={{ fontSize: '1.05rem', color: 'var(--primary)' }}>
-                                {isJobRunning
-                                    ? `Procesando remito ${Math.min((jobState.currentRemitoIndex || 0) + 1, jobState.totalRemitos)} de ${jobState.totalRemitos}`
-                                    : isJobCancelled
-                                        ? 'Proceso Cancelado por el Usuario'
-                                        : jobState.status === 'error'
-                                            ? 'Proceso finalizado con error general'
-                                            : 'Proceso Finalizado'}
+                                {isJobActive
+                                    ? `Procesando remito ${Math.min((jobState.currentRemitoIndex || 0) + 1, jobMetrics.total || 1)} de ${jobMetrics.total}`
+                                    : formatJobStatusLabel(jobState.status)}
                             </strong>
-                            <span className={`badge ${isJobRunning ? 'badge-info' : isJobCancelled ? 'badge-warning' : jobState.status === 'error' ? 'badge-error' : 'badge-success'}`}>
-                                {jobState.percent ?? 0}%
-                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                <span
+                                    className={`badge ${
+                                        isJobActive
+                                            ? (isJobCancelling ? 'badge-warning' : 'badge-info')
+                                            : (isJobCancelled || jobState.status === 'completed_with_errors')
+                                                ? 'badge-warning'
+                                                : isJobFailed
+                                                    ? 'badge-error'
+                                                    : 'badge-success'
+                                    }`}
+                                >
+                                    {formatJobStatusLabel(jobState.status)} · {jobState.percent ?? 0}%
+                                </span>
+                            </div>
                         </div>
 
                         <div className="dy-progress-track">
                             <div
-                                className={`dy-progress-fill ${!isJobRunning && jobState.status === 'completed' ? 'completed' : ''}`}
+                                className={`dy-progress-fill ${
+                                    !isJobActive && jobState.status === 'completed'
+                                        ? 'completed'
+                                        : (!isJobActive && isJobFailed)
+                                            ? 'error'
+                                            : (!isJobActive && (isJobCancelled || jobState.status === 'completed_with_errors'))
+                                                ? 'warning'
+                                                : ''
+                                }`}
                                 style={{ width: `${jobState.percent ?? 0}%` }}
                             />
                         </div>
@@ -1323,74 +1486,136 @@ const RegeneracionCOT = () => {
                         <p style={{ fontSize: '0.94rem', color: 'var(--text-muted)', margin: 0 }}>
                             {jobState.currentStepDescription}
                         </p>
+
+                        <div className="dy-job-stats">
+                            <div className="dy-job-stat-pill">
+                                <span>Procesados</span>
+                                <strong>{jobMetrics.procesados} / {jobMetrics.total}</strong>
+                            </div>
+                            <div className="dy-job-stat-pill success">
+                                <span>Exitosos</span>
+                                <strong>{jobMetrics.exitosos}</strong>
+                            </div>
+                            <div className="dy-job-stat-pill error">
+                                <span>Fallidos</span>
+                                <strong>{jobMetrics.fallidos}</strong>
+                            </div>
+                            {jobMetrics.canceladosUOmitidos > 0 && (
+                                <div className="dy-job-stat-pill warning">
+                                    <span>Cancelados / Omitidos</span>
+                                    <strong>{jobMetrics.canceladosUOmitidos}</strong>
+                                </div>
+                            )}
+                            {jobMetrics.inciertos > 0 && (
+                                <div className="dy-job-stat-pill warning">
+                                    <span>Verificar en ARBA</span>
+                                    <strong>{jobMetrics.inciertos}</strong>
+                                </div>
+                            )}
+                        </div>
                     </div>
 
-                    {/* Mientras corre: ÚNICAMENTE el botón de Cancelar Proceso */}
-                    {isJobRunning && (
-                        <div style={{ display: 'flex', justifyContent: 'center', marginTop: '20px' }}>
+                    {/* Panel desplegable de log detallado (cerrado por defecto) + Copiar informe completo */}
+                    <JobLogPanel jobState={jobState} logs={jobLogs} />
+
+                    {/* Botón Cancelar mientras el job esté activo */}
+                    {isJobActive && (
+                        <div style={{ display: 'flex', justifyContent: 'center', marginTop: '18px', marginBottom: '18px' }}>
                             <Button
                                 type="button"
                                 variant="danger"
                                 size="lg"
-                                loading={cancellingJob}
+                                loading={cancellingJob || isJobCancelling}
+                                disabled={cancellingJob || isJobCancelling}
                                 onClick={handleCancelarProceso}
                             >
-                                <XCircle size={18} /> Cancelar Proceso
+                                <XCircle size={18} />
+                                {isJobCancelling || cancellingJob ? 'Cancelando proceso...' : 'Cancelar Proceso'}
                             </Button>
                         </div>
                     )}
 
-                    {/* Al finalizar o cancelar: resumen compacto (sin grilla de remitos) + estado del email */}
-                    {!isJobRunning && (
-                        <>
-                            {jobState.status === 'error' && jobState.error && (
-                                <div className="error-banner" style={{ marginTop: 0, marginBottom: '20px' }}>
-                                    <AlertCircle size={20} style={{ flexShrink: 0 }} />
-                                    <div>
-                                        <strong>Error en la ejecución</strong>
-                                        <div style={{ marginTop: '4px' }}>{jobState.error}</div>
-                                    </div>
-                                </div>
-                            )}
-
-                            {isJobCancelled && jobState.cancelledAtStep && (
-                                <div className="info-banner-warning" style={{ marginTop: 0, marginBottom: '20px' }}>
-                                    <XCircle size={20} style={{ flexShrink: 0, marginTop: '2px' }} />
-                                    <div>
-                                        <strong>El proceso fue cancelado</strong>
-                                        <div style={{ marginTop: '4px', color: 'var(--text)' }}>
-                                            Punto donde se detuvo: {jobState.cancelledAtStep}
-                                        </div>
-                                    </div>
-                                </div>
-                            )}
-
-                            <div style={{
-                                display: 'grid',
-                                gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
-                                gap: '12px',
-                                marginBottom: '16px'
-                            }}>
-                                <div style={{ padding: '16px', borderRadius: '14px', background: 'var(--surface-hover)', textAlign: 'center', border: '1px solid var(--border)' }}>
-                                    <div style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-muted)' }}>Total Seleccionados</div>
-                                    <div style={{ fontSize: '1.6rem', fontWeight: 800, color: 'var(--primary)', marginTop: '4px' }}>{jobMetrics.total}</div>
-                                </div>
-                                <div style={{ padding: '16px', borderRadius: '14px', background: 'rgba(16, 185, 129, 0.1)', textAlign: 'center', border: '1px solid rgba(16, 185, 129, 0.3)' }}>
-                                    <div style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--success)' }}>Exitosos</div>
-                                    <div style={{ fontSize: '1.6rem', fontWeight: 800, color: 'var(--success)', marginTop: '4px' }}>{jobMetrics.exitosos}</div>
-                                </div>
-                                <div style={{ padding: '16px', borderRadius: '14px', background: 'rgba(239, 68, 68, 0.1)', textAlign: 'center', border: '1px solid rgba(239, 68, 68, 0.3)' }}>
-                                    <div style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--error)' }}>Con Error</div>
-                                    <div style={{ fontSize: '1.6rem', fontWeight: 800, color: 'var(--error)', marginTop: '4px' }}>{jobMetrics.fallidos}</div>
-                                </div>
-                                {jobMetrics.canceladosUOmitidos > 0 && (
-                                    <div style={{ padding: '16px', borderRadius: '14px', background: 'rgba(245, 158, 11, 0.1)', textAlign: 'center', border: '1px solid rgba(245, 158, 11, 0.3)' }}>
-                                        <div style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--warning)' }}>Cancelados / Omitidos</div>
-                                        <div style={{ fontSize: '1.6rem', fontWeight: 800, color: 'var(--warning)', marginTop: '4px' }}>{jobMetrics.canceladosUOmitidos}</div>
-                                    </div>
-                                )}
+                    {/* Banners de error o cancelación */}
+                    {!isJobActive && isJobFailed && jobState.error && (
+                        <div className="error-banner" style={{ marginTop: '16px', marginBottom: '16px' }}>
+                            <AlertCircle size={20} style={{ flexShrink: 0 }} />
+                            <div>
+                                <strong>Error en la ejecución</strong>
+                                <div style={{ marginTop: '4px' }}>{jobState.error}</div>
                             </div>
+                        </div>
+                    )}
 
+                    {!isJobActive && isJobCancelled && jobState.cancelledAtStep && (
+                        <div className="info-banner-warning" style={{ marginTop: '16px', marginBottom: '16px' }}>
+                            <XCircle size={20} style={{ flexShrink: 0, marginTop: '2px' }} />
+                            <div>
+                                <strong>El proceso fue cancelado</strong>
+                                <div style={{ marginTop: '4px', color: 'var(--text)' }}>
+                                    Punto donde se detuvo: {jobState.cancelledAtStep}
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Resultados individuales por remito (en vivo y al finalizar) */}
+                    {Array.isArray(jobState.results) && jobState.results.length > 0 && (
+                        <div className="form-section" style={{ marginTop: '18px' }}>
+                            <div className="form-section-title">
+                                <FileText size={16} /> Resultados Individuales por Remito ({jobState.results.length})
+                            </div>
+                            <div style={{ overflowX: 'auto' }}>
+                                <table className="results-table-sm dy-item-status-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Remito</th>
+                                            <th>Cliente</th>
+                                            <th>Estado</th>
+                                            <th>Nro. COT</th>
+                                            <th>Detalle</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {jobState.results.map((item, idx) => {
+                                            const st = item.status || (item.success ? 'success' : (item.pending ? 'pending' : 'error'));
+                                            const badgeClass = st === 'success'
+                                                ? 'badge-success'
+                                                : st === 'error'
+                                                    ? 'badge-error'
+                                                    : (st === 'cancelled' || st === 'skipped' || st === 'uncertain')
+                                                        ? 'badge-warning'
+                                                        : 'badge-info';
+                                            return (
+                                                <tr key={item.id ?? item.remitoId ?? idx}>
+                                                    <td style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>
+                                                        {item.comprobante || item.docNroInt || item.remitoId}
+                                                    </td>
+                                                    <td>{item.cliente || '-'}</td>
+                                                    <td style={{ whiteSpace: 'nowrap' }}>
+                                                        <span className={`badge ${badgeClass}`}>
+                                                            {st === 'uncertain' && <AlertTriangle size={12} />}
+                                                            {st === 'pending' && <Clock size={12} />}
+                                                            {formatItemStatusLabel(st)}
+                                                        </span>
+                                                    </td>
+                                                    <td style={{ fontFamily: 'monospace', fontWeight: 700, whiteSpace: 'nowrap' }}>
+                                                        {item.nroCOT || '-'}
+                                                    </td>
+                                                    <td style={{ color: st === 'error' ? 'var(--error)' : 'var(--text-muted)' }}>
+                                                        {item.error || (item.requiresVerification ? 'Requiere verificación en ARBA' : '-')}
+                                                    </td>
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Resumen por email y acciones al finalizar o cancelar */}
+                    {!isJobActive && (
+                        <>
                             {jobState.emailSummary && (
                                 jobState.emailSummary.sent ? (
                                     <div className="info-banner-success">
@@ -1415,7 +1640,17 @@ const RegeneracionCOT = () => {
                                 )
                             )}
 
-                            <div style={{ marginTop: '28px', textAlign: 'center', display: 'flex', justifyContent: 'center' }}>
+                            <div style={{ marginTop: '24px', display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '12px' }}>
+                                {jobMetrics.reintentables > 0 && (isJobCancelled || isJobFailed || jobState.status === 'completed_with_errors') && (
+                                    <Button
+                                        type="button"
+                                        variant="primary"
+                                        loading={retryingJob}
+                                        onClick={handleReintentarFallidos}
+                                    >
+                                        <RefreshCcw size={17} /> Reintentar pendientes / fallidos ({jobMetrics.reintentables})
+                                    </Button>
+                                )}
                                 <Button onClick={resetFlow} variant="secondary">
                                     <RefreshCcw size={18} /> Nueva Búsqueda
                                 </Button>

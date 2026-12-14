@@ -938,6 +938,199 @@ input:focus, select:focus {
   background: linear-gradient(90deg, #059669 0%, #10b981 100%);
 }
 
+.dy-progress-fill.warning {
+  background: linear-gradient(90deg, #d97706 0%, #f59e0b 100%);
+}
+
+.dy-progress-fill.error {
+  background: linear-gradient(90deg, #b91c1c 0%, #ef4444 100%);
+}
+
+.dy-job-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.dy-job-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.dy-job-stat-pill strong {
+  color: var(--primary);
+  font-weight: 800;
+}
+
+.dy-job-stat-pill.success strong { color: var(--success); }
+.dy-job-stat-pill.error strong { color: var(--error); }
+.dy-job-stat-pill.warning strong { color: var(--warning); }
+
+/* ===== Job Log Panel ===== */
+.dy-log-panel {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+  margin-top: 12px;
+}
+
+.dy-log-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--surface-hover);
+  border-bottom: 1px solid transparent;
+}
+
+.dy-log-toggle-btn,
+.dy-log-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px 12px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.dy-log-toggle-btn:hover,
+.dy-log-copy-btn:hover {
+  border-color: var(--accent-text);
+  color: var(--accent-text);
+}
+
+.dy-log-count-pill {
+  background: var(--accent-soft-bg);
+  color: var(--accent-text);
+  border-radius: var(--radius-pill);
+  padding: 1px 7px;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.dy-log-body {
+  position: relative;
+  border-top: 1px solid var(--border);
+}
+
+.dy-log-viewport {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Courier New", monospace;
+  font-size: 0.78rem;
+  line-height: 1.48;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.dy-log-empty {
+  color: var(--text-muted);
+  font-style: italic;
+  padding: 8px 4px;
+}
+
+.dy-log-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 4px;
+  border-bottom: 1px dashed var(--border);
+  word-break: break-word;
+}
+
+.dy-log-row:last-child {
+  border-bottom: none;
+}
+
+.dy-log-ts {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.dy-log-level {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.dy-log-level-info {
+  background: rgba(59, 130, 246, 0.12);
+  color: #2563eb;
+}
+
+.dy-log-level-success {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.dy-log-level-warning {
+  background: rgba(245, 158, 11, 0.15);
+  color: #d97706;
+}
+
+.dy-log-level-error {
+  background: rgba(239, 68, 68, 0.14);
+  color: #dc2626;
+}
+
+.dark-theme .dy-log-level-info { color: #60a5fa; }
+.dark-theme .dy-log-level-success { color: #34d399; }
+.dark-theme .dy-log-level-warning { color: #fbbf24; }
+.dark-theme .dy-log-level-error { color: #f87171; }
+
+.dy-log-step {
+  color: var(--text-muted);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.dy-log-msg {
+  flex: 1;
+  min-width: 0;
+}
+
+.dy-log-jump-btn {
+  position: sticky;
+  bottom: 8px;
+  margin: 0 auto 8px auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  border-radius: var(--radius-pill);
+  background: var(--dy-blue);
+  color: #ffffff;
+  border: none;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+}
+
+.dy-item-status-table tr:hover {
+  cursor: default;
+}
+
 .dy-trip-banner {
   background: var(--surface-hover);
   border: 1px solid var(--border);
