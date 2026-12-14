@@ -1,0 +1,92 @@
+services:
+  cot-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: dy-cot-api:${COT_IMAGE_TAG:-latest}
+    container_name: dy-cot-api
+    restart: unless-stopped
+    env_file:
+      - ${COT_ENV_FILE:-./server/.env.docker}
+    environment:
+      PORT: ${COT_API_PORT:-5700}
+      COT_INLINE_WORKER: "false"
+    ports:
+      - "127.0.0.1:${COT_API_BIND_PORT:-5700}:${COT_API_PORT:-5700}"
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || 5700) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - dy-cot-net
+      - portal-mysql-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  cot-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    image: dy-cot-worker:${COT_IMAGE_TAG:-latest}
+    container_name: dy-cot-worker
+    restart: unless-stopped
+    init: true
+    env_file:
+      - ${COT_ENV_FILE:-./server/.env.docker}
+    environment:
+      COT_INLINE_WORKER: "false"
+    shm_size: 512m
+    mem_limit: 1200m
+    cpus: 1.0
+    depends_on:
+      cot-api:
+        condition: service_healthy
+    volumes:
+      - cot_worker_txts:/app/txts
+    networks:
+      - dy-cot-net
+      - portal-mysql-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  cot-tunnel:
+    profiles:
+      - tunnel
+    image: cloudflare/cloudflared:latest
+    container_name: dy-cot-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    mem_limit: 64m
+    cpus: 0.2
+    depends_on:
+      cot-api:
+        condition: service_healthy
+    networks:
+      - dy-cot-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+networks:
+  dy-cot-net:
+    driver: bridge
+  portal-mysql-net:
+    external: true
+    name: ${PORTAL_MYSQL_DOCKER_NETWORK:-donyeyo-backend-prod_default}
+
+volumes:
+  cot_worker_txts:

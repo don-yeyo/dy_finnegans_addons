@@ -1,0 +1,33 @@
+FROM node:20-bookworm-slim
+
+WORKDIR /app
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+# Instalar dependencias de producción del worker
+COPY server/package*.json ./
+RUN npm ci --omit=dev 2>/dev/null || npm install --omit=dev --no-audit --no-fund
+
+# Instalar Chromium y librerías del sistema exactamente compatibles con playwright-core
+RUN npx playwright-core install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copiar código fuente del worker y servicios
+COPY server/ ./
+
+RUN mkdir -p /app/txts \
+    && chown -R node:node /app /ms-playwright
+
+ENV NODE_ENV=production \
+    COT_INLINE_WORKER=false \
+    ARBA_PLAYWRIGHT_HEADLESS=true \
+    ARBA_PLAYWRIGHT_CHANNEL= \
+    ARBA_PLAYWRIGHT_SERVERLESS=false \
+    ARBA_BLOCK_NON_ESSENTIAL_ASSETS=true
+
+USER node
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
+    CMD node -e "const { getJobRepository } = require('./repositories/jobRepository'); getJobRepository().healthCheck().then(h => process.exit(h && h.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "worker/index.js"]

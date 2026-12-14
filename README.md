@@ -2,7 +2,9 @@
 
 Sistema web interno (**Don Yeyo Tools** en escritorio y **Tools** en vista móvil, con diseño adaptable, sin footer y tokens de contraste en modo claro/oscuro) que integra consultas al ERP Finnegans con servicios externos (ARBA, ARCA) y notificaciones corporativas.
 
-> **Documentación funcional:** Ver el paso a paso completo para usuarios finales en [manual_de_usuario_cot.md](./manual_de_usuario_cot.md).
+> **Documentación funcional y operativa:**
+> - Paso a paso para usuarios finales: [manual_de_usuario_cot.md](./manual_de_usuario_cot.md).
+> - Guía de despliegue y rollback en AWS EC2 + Docker: [DEPLOY_AWS_DOCKER.md](./DEPLOY_AWS_DOCKER.md).
 
 ## Stack Tecnológico
 
@@ -153,17 +155,20 @@ npm run install-all
 ### Ejecución
 
 ```bash
-# Iniciar server + client en paralelo
+# Iniciar server + client en paralelo (cuando driver=memory en local, la API levanta un worker embebido automáticamente)
 npm run dev
 
-# Solo server
+# Solo server (o API standalone; con COT_INLINE_WORKER=false no inicia worker embebido)
 npm run server
 
 # Solo client
 npm run client
 
-# Solo worker persistente COT (en terminal separada cuando COT_JOB_STORE_DRIVER=mysql o memoria compartida)
+# Solo worker persistente COT (en terminal separada o contenedor dedicado cuando COT_JOB_STORE_DRIVER=mysql)
 npm run worker
+
+# Levantar stack productivo con Docker Compose (API + Worker Playwright; agregar --profile tunnel para Cloudflare Tunnel)
+docker compose up -d --build
 
 # Validación completa pre-commit (lint + tests + build + anti-secretos)
 npm run precommit
@@ -180,23 +185,33 @@ npm run test:cancel
 dy_finnegans_addons/
 ├── package.json
 ├── netlify.toml
+├── docker-compose.yml                   # Orquestación cot-api + cot-worker (+ perfil tunnel)
+├── Dockerfile.api                       # Imagen Node.js ligera para API Express
+├── Dockerfile.worker                    # Imagen Node.js + Chromium oficial de playwright-core
+├── DEPLOY_AWS_DOCKER.md                 # Guía de despliegue, monitoreo y rollback en AWS EC2
+├── .dockerignore
 ├── .gitignore
 ├── README.md
 ├── client/                              # Frontend (React + Vite)
 │   └── src/
-│       ├── components/                  # Layout, Header, Drawer, Modal, Button, FormElements
+│       ├── components/                  # Layout, Header, Drawer, Modal, Button, FormElements, JobLogPanel
 │       ├── config/                      # ThemeContext, AuthContext, msal
 │       ├── pages/                       # Dashboard, Settings, cot/RegeneracionCOT
-│       └── services/                    # api.js (Axios + interceptor JWT)
-└── server/                              # Backend (Express)
+│       ├── services/                    # api.js (Axios + FinnegansService + JobsService + CotService)
+│       └── utils/                       # jobLogReport.js (informe HTML/texto y Clipboard API)
+└── server/                              # Backend (Express + Worker Playwright)
+    ├── docker.env.template              # Plantilla de variables para despliegue Docker en AWS EC2
+    ├── db/                              # schema.sql (MySQL 5.6+) y mysqlPool.js
+    ├── repositories/                    # jobRepository.js (MemoryJobRepository + MysqlJobRepository)
+    ├── worker/                          # index.js + cotWorker.js (ejecución secuencial y cancelación cooperativa)
     ├── functions/
     │   ├── netlify-handler.js           # Entrypoint Functions v2 API Express (comparte server/node_modules)
     │   └── cot-worker-background.js     # Background Function v2 (15 min) para Playwright COT
     ├── netlify-handler.js               # Adapter Web Request/Response + Lambda -> Express
     ├── netlify-cot-worker.js            # Lógica autenticada del Background Worker COT
     ├── middleware/                      # authMiddleware (JWKS Microsoft + COT_AUTHORIZED_EMAILS)
-    ├── controllers/                     # finnegansController, cotController, systemController
-    ├── routes/                          # finnegans, cot, system
+    ├── controllers/                     # finnegansController, jobsController, cotController, systemController
+    ├── routes/                          # finnegans, jobs, cot, system
     └── services/                        # finnegansService, arbaService, arbaPlaywrightService, jobStoreService, mailerService
 ```
 

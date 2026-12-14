@@ -1,0 +1,20 @@
+# Git y entorno local
+.git
+.gitignore
+**/.env
+**/.env.*
+!**/*.template
+
+# Dependencias y builds locales
+node_modules
+**/node_modules
+client/dist
+
+# Documentación pesada, capturas y archivos temporales
+docs
+assets
+*.pdf
+*.log
+server/txts
+server/scratch
+tmp
