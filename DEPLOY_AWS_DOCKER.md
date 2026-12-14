@@ -139,7 +139,20 @@ Respuesta esperada: `{"status":"ok","service":"dy-cot-api","driver":"mysql","dbO
 
 ## 5. Exposición HTTPS sin Subdominio Nuevo (Cloudflare Tunnel) y Netlify
 
-Dado que el frontend en Netlify corre sobre HTTPS, el navegador bloquea peticiones hacia IP HTTP directa (*Mixed Content*). Para exponer `http://cot-api:5700` por HTTPS sin abrir puertos entrantes en el Security Group ni tocar Apache/Portal de Pedidos:
+Dado que el frontend en Netlify corre sobre HTTPS, el navegador bloquea peticiones hacia IP HTTP directa (*Mixed Content*). Para exponer `http://cot-api:5700` por HTTPS sin abrir puertos entrantes en el Security Group ni tocar Apache/Portal de Pedidos existen dos modalidades con `cloudflared`:
+
+### Opción A — Quick Tunnel inmediato (sin cuenta ni dominio adicional)
+
+Ideal para validar de inmediato tras el despliegue:
+
+```bash
+docker compose --profile quick-tunnel up -d
+docker compose logs cot-quick-tunnel | grep trycloudflare
+```
+
+> **Importante:** la URL `https://<subdominio-aleatorio>.trycloudflare.com` cambia si se recrea o reinicia el contenedor `dy-cot-quick-tunnel`. Cuando quieras una URL fija permanente, migrá a la Opción B o a un subdominio corporativo `cot-api.donyeyo.com.ar` detrás de Apache/Certbot.
+
+### Opción B — Named Tunnel permanente en Cloudflare Zero Trust
 
 1. Crear un túnel en Cloudflare Zero Trust apuntando el *Public Hostname* al servicio interno `http://cot-api:5700` (o bien apuntando a `http://127.0.0.1:5700` si corre en el host).
 2. Exportar el token de manera segura (por ejemplo en un `.env` junto a `docker-compose.yml`, fuera de Git, con `chmod 600`):
@@ -150,9 +163,12 @@ chmod 600 .env
 docker compose --profile tunnel up -d
 ```
 
+### Actualización de Netlify
+
 3. Configurar en **Netlify -> Environment variables**:
    - `VITE_API_URL=https://<tu-hostname-del-tunel>/api`
-   - Agregar ese dominio también si corresponde, manteniendo `CORS_ALLOWED_ORIGINS=https://dy-cot.netlify.app` en `server/.env.docker`.
+   - `VITE_DEFAULT_HUMAN_SIMULATION=false`
+   - Mantener `CORS_ALLOWED_ORIGINS=https://dy-cot.netlify.app` en `server/.env.docker`.
 4. Re-desplegar el sitio de Netlify para que el bundle React tome el nuevo `VITE_API_URL`.
 
 ---

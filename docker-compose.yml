@@ -81,6 +81,26 @@ services:
         max-size: "5m"
         max-file: "2"
 
+  cot-quick-tunnel:
+    profiles:
+      - quick-tunnel
+    image: cloudflare/cloudflared:latest
+    container_name: dy-cot-quick-tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://cot-api:5700
+    mem_limit: 64m
+    cpus: 0.2
+    depends_on:
+      cot-api:
+        condition: service_healthy
+    networks:
+      - dy-cot-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
 networks:
   dy-cot-net:
     driver: bridge
