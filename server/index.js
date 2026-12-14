@@ -8,6 +8,8 @@ require('dotenv').config();
 
 const { getJobRepository, resolveRepositoryDriver } = require('./repositories/jobRepository');
 
+let activeInlineWorker = null;
+
 // Cargar certificados raíz del sistema operativo (necesario detrás de proxies corporativos/antivirus)
 try {
     if (typeof tls.setDefaultCACertificates === 'function' && typeof tls.getCACertificates === 'function') {
@@ -127,6 +129,7 @@ app.get('/api/health', async (req, res) => {
             service: 'dy-cot-api',
             driver: health?.driver || resolveRepositoryDriver(),
             dbOk: Boolean(health?.ok),
+            inlineWorker: Boolean(activeInlineWorker),
             timestamp: new Date().toISOString()
         });
     } catch (err) {
@@ -163,16 +166,54 @@ app.use((err, req, res, next) => {
 // Iniciar el servidor únicamente en ejecución directa fuera de entorno serverless
 if (require.main === module && process.env.NETLIFY !== 'true') {
     (async () => {
+        const repo = getJobRepository();
+        const driver = resolveRepositoryDriver();
         try {
-            const repo = getJobRepository();
             await repo.init();
-            console.log(`[API] Persistencia inicializada (driver=${resolveRepositoryDriver()}).`);
+            console.log(`[API] Persistencia inicializada (driver=${driver}).`);
+
+            const inlineEnv = String(process.env.COT_INLINE_WORKER || '').trim().toLowerCase();
+            const shouldStartInlineWorker = inlineEnv === 'true' || (driver === 'memory' && inlineEnv !== 'false');
+
+            if (shouldStartInlineWorker) {
+                const CotWorker = require('./worker/cotWorker');
+                activeInlineWorker = new CotWorker({ repo });
+                await activeInlineWorker.start();
+                console.log(`[API] Worker embebido iniciado (driver=${driver}).`);
+            }
         } catch (initErr) {
-            console.error('[API] Error inicializando repositorio de trabajos:', initErr.message);
+            console.error('[API] Error inicializando repositorio/worker de trabajos:', initErr.message);
         }
-        app.listen(PORT, () => {
+
+        const server = app.listen(PORT, () => {
             console.log(`[Finnegans Addons] v1.1.0 - Server running on port ${PORT}`);
         });
+
+        let shuttingDown = false;
+        const gracefulShutdown = async (signal) => {
+            if (shuttingDown) return;
+            shuttingDown = true;
+            console.log(`[API] Señal ${signal} recibida. Cerrando servidor ordenadamente...`);
+            try {
+                await new Promise((resolve) => server.close(() => resolve()));
+            } catch (_) { }
+            try {
+                if (activeInlineWorker) {
+                    await activeInlineWorker.stop({ wait: true });
+                }
+            } catch (workerErr) {
+                console.error('[API] Error deteniendo worker embebido:', workerErr.message);
+            }
+            try {
+                await repo.close();
+            } catch (repoErr) {
+                console.error('[API] Error cerrando repositorio:', repoErr.message);
+            }
+            process.exit(0);
+        };
+
+        process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+        process.on('SIGINT', () => gracefulShutdown('SIGINT'));
     })();
 }
 
