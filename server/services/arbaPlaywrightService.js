@@ -61,8 +61,8 @@ class ArbaPlaywrightService {
         this.viewportWidth = parseInt(process.env.ARBA_PLAYWRIGHT_VIEWPORT_WIDTH, 10) || 1366;
         this.viewportHeight = parseInt(process.env.ARBA_PLAYWRIGHT_VIEWPORT_HEIGHT, 10) || 900;
 
-        // Simulación humana
-        this.humanSimulation = process.env.ARBA_PLAYWRIGHT_HUMAN_SIMULATION !== 'false';
+        // Simulación humana (desactivada por defecto salvo ARBA_PLAYWRIGHT_HUMAN_SIMULATION=true)
+        this.humanSimulation = process.env.ARBA_PLAYWRIGHT_HUMAN_SIMULATION === 'true';
         this.minDelayMs = parseInt(process.env.ARBA_HUMAN_MIN_DELAY_MS, 10) || 60;
         this.maxDelayMs = parseInt(process.env.ARBA_HUMAN_MAX_DELAY_MS, 10) || 180;
         this.actionPauseMs = parseInt(process.env.ARBA_HUMAN_ACTION_PAUSE_MS, 10) || 450;

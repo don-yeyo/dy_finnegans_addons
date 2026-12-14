@@ -138,7 +138,9 @@ const crearJob = async (req, res) => {
             transporte: normTransporte,
             remitos,
             options: {
-                humanSimulation: typeof humanSimulation === 'boolean' ? humanSimulation : true
+                humanSimulation: typeof humanSimulation === 'boolean'
+                    ? humanSimulation
+                    : (process.env.ARBA_PLAYWRIGHT_HUMAN_SIMULATION === 'true')
             }
         });
 
@@ -375,7 +377,9 @@ const reintentarJob = async (req, res) => {
             hojaRuta: existing.hojaRuta || {},
             transporte: existing.transporte || {},
             remitos: remitosToRetry,
-            options: existing.options || { humanSimulation: true }
+            options: existing.options || {
+                humanSimulation: process.env.ARBA_PLAYWRIGHT_HUMAN_SIMULATION === 'true'
+            }
         });
 
         await repo.appendLog(newJobId, {

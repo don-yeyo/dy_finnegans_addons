@@ -30,6 +30,8 @@ const JOB_POLL_INTERVAL_MS = Math.max(
     parseInt(import.meta.env.VITE_JOB_POLL_INTERVAL_MS, 10) || 2500
 );
 
+const DEFAULT_HUMAN_SIMULATION = String(import.meta.env.VITE_DEFAULT_HUMAN_SIMULATION || 'false').trim().toLowerCase() === 'true';
+
 const getDefaultDepartureDateTime = (offsetHours = DEFAULT_DEPARTURE_OFFSET_HOURS, nowMs = Date.now()) => {
     const target = new Date(nowMs + offsetHours * 60 * 60 * 1000);
     const yyyy = String(target.getFullYear());
@@ -108,7 +110,7 @@ const RegeneracionCOT = () => {
         patenteAcoplado: '',
         ...getDefaultDepartureDateTime()
     }));
-    const [humanSimulation, setHumanSimulation] = useState(true);
+    const [humanSimulation, setHumanSimulation] = useState(DEFAULT_HUMAN_SIMULATION);
     const [patentesCamionHistory, setPatentesCamionHistory] = useState(() => loadPatentesHistory(STORAGE_KEY_PATENTES_CAMION));
     const [patentesAcopladoHistory, setPatentesAcopladoHistory] = useState(() => loadPatentesHistory(STORAGE_KEY_PATENTES_ACOPLADO));
 

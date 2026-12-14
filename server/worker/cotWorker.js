@@ -127,7 +127,9 @@ class CotWorker {
         const total = items.length;
         const transporte = job.transporte || {};
         const hojaRuta = job.hojaRuta || {};
-        const humanSimulation = typeof job.options?.humanSimulation === 'boolean' ? job.options.humanSimulation : true;
+        const humanSimulation = typeof job.options?.humanSimulation === 'boolean'
+            ? job.options.humanSimulation
+            : (process.env.ARBA_PLAYWRIGHT_HUMAN_SIMULATION === 'true');
         const usuarioEjecutor = {
             email: job.createdByEmail,
             name: job.createdByName || job.createdByEmail

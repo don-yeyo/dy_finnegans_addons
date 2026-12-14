@@ -118,7 +118,7 @@ npm run install-all
 | `ARBA_PLAYWRIGHT_LOCALE`, `ARBA_PLAYWRIGHT_ACCEPT_LANGUAGE` | Configuración regional (`es-AR`) y cabecera `Accept-Language` del navegador (Supervisor y Headless) | `es-AR` |
 | `ARBA_PLAYWRIGHT_USER_AGENT` | User-Agent opcional explícito (vacío = se genera desde la versión real de Chrome sin `HeadlessChrome`) | _(auto)_ |
 | `ARBA_PLAYWRIGHT_VIEWPORT_WIDTH`, `ARBA_PLAYWRIGHT_VIEWPORT_HEIGHT` | Resolución de ventana utilizada en modo headless | `1366`, `900` |
-| `ARBA_PLAYWRIGHT_HUMAN_SIMULATION` | Activar pausas, tipeo y corrección humana | `true` |
+| `ARBA_PLAYWRIGHT_HUMAN_SIMULATION` | Activar pausas, tipeo y corrección humana por defecto | `false` |
 | `ARBA_HUMAN_MIN_DELAY_MS`, `ARBA_HUMAN_MAX_DELAY_MS`, `ARBA_HUMAN_ACTION_PAUSE_MS`, `ARBA_HUMAN_TYPO_PROBABILITY` | Parámetros de simulación humana | `60`, `180`, `450`, `0.12` |
 | `ARBA_WEB_CUIT`, `ARBA_WEB_CLAVE_CIT` | Credenciales de ingreso web ARBA (CUIT y Clave CIT) | `30643380265`, `...` |
 | `ARBA_ORIGEN_PROVINCIA_TEMP`, `ARBA_ORIGEN_PROVINCIA`, `ARBA_ORIGEN_LOCALIDAD_VALUE`, `ARBA_ORIGEN_CALLE`, `ARBA_ORIGEN_NUMERO` | Datos fijos de origen del emisor para el formulario web ARBA | `C`, `B`, `8029`, `Elguea Román`, `552` |
@@ -150,6 +150,7 @@ npm run install-all
 | `VITE_DEFAULT_COT_DAYS` | Días por defecto para el listado alternativo de viajes vigentes (1 a 5) | `5` |
 | `VITE_DEFAULT_DEPARTURE_OFFSET_HOURS` | Horas a sumar sobre la hora actual para presetear Fecha y Hora de Partida en Paso 2 | `3` |
 | `VITE_JOB_POLL_INTERVAL_MS` | Intervalo (ms) para consultar el estado del lote COT (recomendado `2500` en Netlify para ahorrar créditos) | `2500` |
+| `VITE_DEFAULT_HUMAN_SIMULATION` | Estado inicial del switch de simulación humana (`true` / `false`) | `false` |
 | `VITE_PWA_NAME`, `VITE_PWA_SHORT_NAME`, `VITE_PWA_DESCRIPTION` | Nombre completo, nombre corto y descripción del manifiesto PWA (`manifest.webmanifest`) | `Don Yeyo Tools`, `Tools` |
 
 ### Ejecución
