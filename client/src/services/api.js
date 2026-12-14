@@ -65,6 +65,25 @@ export const COTService = {
         api.post(`/cot/regenerar-lote/${encodeURIComponent(jobId)}/cancelar`),
 };
 
+export const JobsService = {
+    crearJob: (data) =>
+        api.post('/jobs', data),
+    listarJobs: (limit = 20) =>
+        api.get('/jobs', { params: { limit, _t: Date.now() } }),
+    obtenerJob: (jobId) =>
+        api.get(`/jobs/${encodeURIComponent(jobId)}`, {
+            params: { _t: Date.now() }
+        }),
+    obtenerLogs: (jobId, afterId = 0, limit = 500) =>
+        api.get(`/jobs/${encodeURIComponent(jobId)}/logs`, {
+            params: { afterId, limit, _t: Date.now() }
+        }),
+    cancelarJob: (jobId) =>
+        api.post(`/jobs/${encodeURIComponent(jobId)}/cancel`),
+    reintentarJob: (jobId, body = {}) =>
+        api.post(`/jobs/${encodeURIComponent(jobId)}/retry`, body),
+};
+
 export const SystemService = {
     getVersion: (v) =>
         api.get(`/system/version${v ? `?v=${v}` : ''}`),
