@@ -91,6 +91,7 @@ npm run install-all
 | `FINNEGANS_COT_MASIVO_REPORT` | Reporte de cabecera y detalle COT (incluye código ARBA por producto) | `USR_ViewApiCOTMasivo` |
 | `FINNEGANS_DETALLE_TX_REPORT` | Reporte de identificación de transacción | `DETALLEXTRANSACCION` |
 | `FINNEGANS_PRODUCTOS_CACHE_TTL_MIN` | TTL en minutos del caché en memoria para códigos ARBA y fichas de productos | `120` |
+| `FINNEGANS_TOKEN_TTL_MIN` | TTL en minutos del token OAuth2 de Finnegans en memoria (con refresh automático ante HTTP `401`) | `20` |
 | `FINNEGANS_PRODUCTOS_CONCURRENCY` | Concurrencia máxima para consultar `GET /api/producto/{codigo}` al resolver familias (> límite ARBA) | `6` |
 | `FG_PDF_AUTH`, `FG_PDF_AUTH_CLIENTID`, `FG_PDF_AUTH_CLIENTSECRET`, `FG_REPORT_ID`, `FG_PDF` | Endpoints y credenciales de Finnegans GO PDF | `https://go.finneg.com/...` |
 | `ARBA_COT_USER` / `ARBA_COT_PASSWORD` / `ARBA_CUIT_EMPRESA` | Credenciales y CUIT para ARBA COT | `30643380265` |

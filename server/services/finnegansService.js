@@ -53,6 +53,7 @@ class FinnegansService {
         this.remitoSearchDays = parseInt(process.env.FINNEGANS_REMITO_SEARCH_DAYS, 10) || 30;
         this.productosCacheTtlMs = (parseInt(process.env.FINNEGANS_PRODUCTOS_CACHE_TTL_MIN, 10) || 120) * 60 * 1000;
         this.productosConcurrency = Math.max(1, parseInt(process.env.FINNEGANS_PRODUCTOS_CONCURRENCY, 10) || 6);
+        this.tokenTtlMs = Math.max(5, parseInt(process.env.FINNEGANS_TOKEN_TTL_MIN, 10) || 20) * 60 * 1000;
 
         // Finnegans GO PDF API
         this.pdfAuthUrl = process.env.FG_PDF_AUTH || '';
@@ -64,6 +65,7 @@ class FinnegansService {
 
         this._accessToken = null;
         this._tokenExpiry = null;
+        this._tokenInFlight = null;
         this._productoArbaCache = new Map();
         this._productoDetalleCache = new Map();
         this._clienteCache = new Map();
@@ -94,12 +96,28 @@ class FinnegansService {
     }
 
     /**
-     * Obtiene y cachea el Access Token OAuth2 (client_credentials).
+     * Invalida el Access Token cacheado (solo si coincide con el token fallido, evitando pisar un refresh más reciente).
      */
-    async _getAccessToken({ signal } = {}) {
+    _invalidateToken(failedToken = null) {
+        if (!failedToken || this._accessToken === failedToken) {
+            this._accessToken = null;
+            this._tokenExpiry = null;
+        }
+    }
+
+    /**
+     * Obtiene y cachea el Access Token OAuth2 (client_credentials), deduplicando solicitudes concurrentes.
+     */
+    async _getAccessToken({ signal, forceRefresh = false } = {}) {
         this._throwIfAborted(signal);
-        if (this._accessToken && this._tokenExpiry && Date.now() < this._tokenExpiry - 60000) {
+        if (!forceRefresh && this._accessToken && this._tokenExpiry && Date.now() < this._tokenExpiry - 60000) {
             return this._accessToken;
+        }
+
+        if (this._tokenInFlight) {
+            const token = await this._tokenInFlight;
+            this._throwIfAborted(signal);
+            return token;
         }
 
         const params = new URLSearchParams({
@@ -108,39 +126,72 @@ class FinnegansService {
             client_secret: this.clientSecret
         });
 
-        console.log(`[Finnegans] Solicitando nuevo Access Token a: ${this.tokenUrl}`);
-        const response = await axios.get(`${this.tokenUrl}?${params.toString()}`, {
-            timeout: this.timeout,
-            signal
-        });
+        const fetchPromise = (async () => {
+            console.log(`[Finnegans] Solicitando nuevo Access Token a: ${this.tokenUrl}${forceRefresh ? ' (refresh forzado)' : ''}`);
+            const response = await axios.get(`${this.tokenUrl}?${params.toString()}`, {
+                timeout: this.timeout,
+                signal
+            });
+            const newToken = response.data.toString().trim();
+            this._accessToken = newToken;
+            this._tokenExpiry = Date.now() + this.tokenTtlMs;
+            console.log('[Finnegans] Token obtenido exitosamente.');
+            return newToken;
+        })();
 
-        this._accessToken = response.data.toString().trim();
-        this._tokenExpiry = Date.now() + 3600000;
-        console.log('[Finnegans] Token obtenido exitosamente.');
-        return this._accessToken;
+        this._tokenInFlight = fetchPromise;
+        try {
+            return await fetchPromise;
+        } finally {
+            if (this._tokenInFlight === fetchPromise) {
+                this._tokenInFlight = null;
+            }
+        }
+    }
+
+    /**
+     * Ejecuta una petición GET autenticada contra Finnegans con renovación automática de token única ante HTTP 401.
+     */
+    async _getWithAuthRetry(url, params = {}, { signal } = {}) {
+        this._throwIfAborted(signal);
+        let token = await this._getAccessToken({ signal });
+        let queryParams = { ACCESS_TOKEN: token, ...params };
+        this._logCurl(url, queryParams);
+
+        try {
+            return await axios.get(url, {
+                params: queryParams,
+                timeout: this.timeout,
+                signal
+            });
+        } catch (err) {
+            if (signal?.aborted || err.code === 'ERR_CANCELED' || err.code === 'JOB_CANCELLED') {
+                throw err;
+            }
+            if (err.response?.status !== 401) {
+                throw err;
+            }
+
+            console.warn(`[Finnegans] HTTP 401 en ${url}. Invalidando token cacheado y reintentando con un token nuevo...`);
+            this._invalidateToken(token);
+            token = await this._getAccessToken({ signal, forceRefresh: true });
+            queryParams = { ACCESS_TOKEN: token, ...params };
+            this._logCurl(url, queryParams);
+
+            return axios.get(url, {
+                params: queryParams,
+                timeout: this.timeout,
+                signal
+            });
+        }
     }
 
     /**
      * Ejecuta un reporte de Finnegans con los parámetros dados.
      */
     async executeReport(reportName, params = {}, { signal } = {}) {
-        this._throwIfAborted(signal);
-        const token = await this._getAccessToken({ signal });
         const url = `${this.apiBase}/reports/${reportName}`;
-
-        const queryParams = {
-            ACCESS_TOKEN: token,
-            ...params
-        };
-
-        this._logCurl(url, queryParams);
-
-        const response = await axios.get(url, {
-            params: queryParams,
-            timeout: this.timeout,
-            signal
-        });
-
+        const response = await this._getWithAuthRetry(url, params, { signal });
         return response.data;
     }
 
@@ -148,19 +199,8 @@ class FinnegansService {
      * Consulta genérica a un endpoint REST de Finnegans.
      */
     async query(endpoint, params = {}, { signal } = {}) {
-        this._throwIfAborted(signal);
-        const token = await this._getAccessToken({ signal });
         const url = `${this.apiBase}/${endpoint}`;
-
-        const queryParams = { ACCESS_TOKEN: token, ...params };
-        this._logCurl(url, queryParams);
-
-        const response = await axios.get(url, {
-            params: queryParams,
-            timeout: this.timeout,
-            signal
-        });
-
+        const response = await this._getWithAuthRetry(url, params, { signal });
         return response.data;
     }
 
@@ -516,15 +556,8 @@ class FinnegansService {
      * Obtiene el detalle completo de una hoja de ruta.
      */
     async getDetalleHojaRuta(hojaRutaId) {
-        const token = await this._getAccessToken();
         const url = `${this.apiBase}/transaccion/${hojaRutaId}`;
-        const queryParams = { ACCESS_TOKEN: token };
-        this._logCurl(url, queryParams);
-
-        const response = await axios.get(url, {
-            params: queryParams,
-            timeout: this.timeout
-        });
+        const response = await this._getWithAuthRetry(url, {});
         return response.data;
     }
 
