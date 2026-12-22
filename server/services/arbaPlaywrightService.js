@@ -30,6 +30,9 @@ class ArbaPlaywrightService {
         this.supervisorMaxItems = parseInt(process.env.ARBA_SUPERVISOR_MAX_ITEMS, 10) || 0;
         this.maxProductosTabla = parseInt(process.env.ARBA_MAX_PRODUCTOS_TABLA, 10) || 30;
         this.productoAgregarRetries = Math.max(1, parseInt(process.env.ARBA_PRODUCTO_AGREGAR_RETRIES, 10) || 2);
+        this.productoDescTimeoutMs = Math.max(1000, parseInt(process.env.ARBA_PRODUCTO_DESC_TIMEOUT_MS, 10) || 10000);
+        this.productoDescRetries = Math.max(1, parseInt(process.env.ARBA_PRODUCTO_DESC_RETRIES, 10) || 3);
+        this.productoRetryDelayMs = Math.max(200, parseInt(process.env.ARBA_PRODUCTO_RETRY_DELAY_MS, 10) || 2000);
         this.agruparProductosExcedente = process.env.ARBA_AGRUPAR_PRODUCTOS_EXCEDENTE !== 'false';
         this.agruparProductosSiempre = process.env.ARBA_AGRUPAR_PRODUCTOS_SIEMPRE === 'true';
         this.reglasAgrupamientoFamilias = this._parseReglasAgrupamientoFamilias(process.env.ARBA_AGRUPAMIENTO_FAMILIAS_JSON);
@@ -138,6 +141,8 @@ class ArbaPlaywrightService {
             itemDetallePrefix: (process.env.ARBA_SEL_ITEM_DETALLE_PREFIX || 'operacionProductoTablaDetalle').trim(),
             itemUnidadPropiaPrefix: (process.env.ARBA_SEL_ITEM_UNIDAD_PROPIA_PREFIX || 'operacionProductoTablaUnidadMedidaPropia').trim(),
             itemCantidadPropiaPrefix: (process.env.ARBA_SEL_ITEM_CANTIDAD_PROPIA_PREFIX || 'operacionProductoTablaCantidadPropia').trim(),
+            itemDescProductoPrefix: (process.env.ARBA_SEL_ITEM_DESC_PRODUCTO_PREFIX || 'descProducto').trim(),
+            itemEliminarPrefix: (process.env.ARBA_SEL_ITEM_ELIMINAR_PREFIX || 'eliminar').trim(),
             botonAgregarItem: process.env.ARBA_SEL_BOTON_AGREGAR_ITEM || '[name="botonAgregar"]',
             confirmarProductos: process.env.ARBA_SEL_CONFIRMAR_PRODUCTOS || '[name="confirmarProductos"]',
             agregarDoc: process.env.ARBA_SEL_AGREGAR_DOC || '#collapseThree > div > fieldset > div > div > input',
@@ -336,8 +341,8 @@ class ArbaPlaywrightService {
             p: 'ol', q: 'wa', r: 'edft', s: 'awedxz', t: 'rfgy',
             u: 'yhji', v: 'cfgb', w: 'qase', x: 'zsdc', y: 'tghu',
             z: 'asx',
-            '0': '9o', '1': '2q', '2': '13w', '3': '24e', '4': '35r',
-            '5': '46t', '6': '57y', '7': '68u', '8': '79i', '9': '80o'
+            '0': '98', '1': '23', '2': '13', '3': '24', '4': '35',
+            '5': '46', '6': '57', '7': '68', '8': '79', '9': '80'
         };
         const lower = String(char).toLowerCase();
         const pool = keyboardNeighbors[lower];
@@ -738,40 +743,65 @@ class ArbaPlaywrightService {
 
     /**
      * Escribe texto en un campo simulando cadencia humana, errores ocasionales y corrección con Backspace.
+     * En campos numéricos/códigos desactiva typos por defecto y siempre verifica el valor final del input.
      */
-    async humanType(page, selector, value, enabled = this.humanSimulation) {
+    async humanType(page, selector, value, enabled = this.humanSimulation, options = {}) {
         this._checkCancelled();
         const text = String(value ?? '');
+        const isNumericText = /^\d+([.,]\d+)?$/.test(text.trim());
+        const allowTypos = typeof options.allowTypos === 'boolean' ? options.allowTypos : !isNumericText;
+        const verify = options.verify !== false;
+        const blurAfter = Boolean(options.blurAfter);
+
         const locator = page.locator(selector).first();
         await this._raceAbort(locator.waitFor({ state: 'visible', timeout: this.timeoutMs }));
         await locator.scrollIntoViewIfNeeded().catch(() => { });
 
         if (!enabled) {
             await this._raceAbort(locator.fill(text));
-            return;
-        }
+        } else {
+            await this.humanMoveAndClick(page, selector, true);
+            await locator.focus().catch(() => { });
+            await page.keyboard.press('Control+A').catch(() => { });
+            await page.keyboard.press('Backspace').catch(() => { });
+            await this.humanPause(120, 280, true);
 
-        await this.humanMoveAndClick(page, selector, true);
-        await page.keyboard.press('Control+A').catch(() => { });
-        await page.keyboard.press('Backspace').catch(() => { });
-        await this.humanPause(120, 280, true);
+            for (let i = 0; i < text.length; i++) {
+                this._checkCancelled();
+                const ch = text[i];
 
-        for (let i = 0; i < text.length; i++) {
-            this._checkCancelled();
-            const ch = text[i];
+                if (allowTypos && text.length > 2 && /[a-zA-Z0-9]/.test(ch) && Math.random() < this.typoProbability) {
+                    const wrongChar = this._getNearbyTypoChar(ch);
+                    await this._raceAbort(page.keyboard.type(wrongChar, { delay: this._randomInt(this.minDelayMs, this.maxDelayMs) }));
+                    await this._sleep(this._randomInt(150, 340));
+                    await this._raceAbort(page.keyboard.press('Backspace'));
+                    await this._sleep(this._randomInt(90, 190));
+                }
 
-            if (text.length > 2 && /[a-zA-Z0-9]/.test(ch) && Math.random() < this.typoProbability) {
-                const wrongChar = this._getNearbyTypoChar(ch);
-                await this._raceAbort(page.keyboard.type(wrongChar, { delay: this._randomInt(this.minDelayMs, this.maxDelayMs) }));
-                await this._sleep(this._randomInt(150, 340));
-                await this._raceAbort(page.keyboard.press('Backspace'));
-                await this._sleep(this._randomInt(90, 190));
+                await this._raceAbort(page.keyboard.type(ch, { delay: this._randomInt(this.minDelayMs, this.maxDelayMs) }));
             }
 
-            await this._raceAbort(page.keyboard.type(ch, { delay: this._randomInt(this.minDelayMs, this.maxDelayMs) }));
+            await this.humanPause(150, this.actionPauseMs, true);
         }
 
-        await this.humanPause(150, this.actionPauseMs, true);
+        if (verify) {
+            const actualVal = await locator.inputValue().catch(() => null);
+            if (actualVal !== null && actualVal.trim() !== text.trim()) {
+                await this._raceAbort(locator.fill(text));
+                await locator.evaluate((el) => {
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }).catch(() => { });
+            }
+        }
+
+        if (blurAfter) {
+            await locator.evaluate((el) => {
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+                if (typeof el.blur === 'function') el.blur();
+            }).catch(() => { });
+        }
     }
 
     /**
@@ -1370,7 +1400,8 @@ class ArbaPlaywrightService {
     async _logDomDiagnostics(page, errorMsg, onLog = null) {
         try {
             if (!page || page.isClosed()) return;
-            const info = await page.evaluate(() => {
+            const descPrefix = this.selectors.itemDescProductoPrefix || 'descProducto';
+            const info = await page.evaluate((dp) => {
                 const isVis = (el) => {
                     const st = window.getComputedStyle(el);
                     return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
@@ -1394,13 +1425,20 @@ class ArbaPlaywrightService {
                     .map(el => (el.textContent || '').trim())
                     .filter(Boolean)
                     .slice(0, 15);
+                const descProductos = Array.from(document.querySelectorAll(`[id^="${dp}"]`))
+                    .filter(el => isVis(el) || (el.textContent || '').trim())
+                    .slice(0, 30)
+                    .map(el => ({ id: el.id, text: (el.textContent || '').trim().slice(0, 80) }));
                 const cantProdEl = document.querySelector('#cantProductos');
                 const cantProductos = cantProdEl ? cantProdEl.value : null;
-                return { url: window.location.href, cantProductos, visibleErrors, inputs };
-            });
+                return { url: window.location.href, cantProductos, visibleErrors, descProductos, inputs };
+            }, descPrefix);
             this._emitLog(onLog, 'error', `[DOM_DIAG] Error: ${errorMsg} | URL: ${info.url}${info.cantProductos !== null ? ` | cantProductos=${info.cantProductos}` : ''}`);
             if (info.visibleErrors?.length) {
                 this._emitLog(onLog, 'error', `[DOM_DIAG] Errores visibles ARBA: ${JSON.stringify(info.visibleErrors)}`);
+            }
+            if (info.descProductos?.length) {
+                this._emitLog(onLog, 'error', `[DOM_DIAG] Descripciones producto (#${descPrefix}*): ${JSON.stringify(info.descProductos)}`);
             }
             this._emitLog(onLog, 'error', `[DOM_DIAG] Controles visibles/selects: ${JSON.stringify(info.inputs)}`);
         } catch (_) {
@@ -1475,6 +1513,190 @@ class ArbaPlaywrightService {
 
             return { filaMensajes, alertasGenerales, cantProductos, nextRowDisplay };
         }, idx).catch(() => ({ filaMensajes: [], alertasGenerales: [], cantProductos: '', nextRowDisplay: 'unknown' }));
+    }
+
+    /**
+     * Espera a que ARBA imprima la descripción del producto en #<descPrefix><idx> o informe código inexistente.
+     */
+    async _esperarDescripcionProducto(page, idx, timeoutMs = this.productoDescTimeoutMs) {
+        const descSel = `#${this.selectors.itemDescProductoPrefix}${idx}`;
+        const errSel = `#MensajeCodigoInexistente${idx}`;
+        try {
+            await this._raceAbort(page.waitForFunction(
+                ({ dSel, eSel }) => {
+                    const descEl = document.querySelector(dSel);
+                    const descText = (descEl?.textContent || '').trim();
+                    if (descText && !/^[.\-_\s]+$/.test(descText)) return true;
+
+                    const errEl = document.querySelector(eSel);
+                    const errText = (errEl?.textContent || '').trim();
+                    if (errText) return true;
+
+                    return false;
+                },
+                { dSel: descSel, eSel: errSel },
+                { timeout: timeoutMs }
+            ));
+        } catch (err) {
+            if (err.code === 'JOB_CANCELLED') throw err;
+            return { ok: false, desc: '', errorMsg: `Tiempo agotado (${timeoutMs}ms) esperando ${descSel}.` };
+        }
+
+        const state = await page.evaluate(({ dSel, eSel }) => ({
+            desc: (document.querySelector(dSel)?.textContent || '').trim(),
+            errMsg: (document.querySelector(eSel)?.textContent || '').trim()
+        }), { dSel: descSel, eSel: errSel }).catch(() => ({ desc: '', errMsg: '' }));
+
+        if (state.errMsg) {
+            return { ok: false, desc: state.desc, errorMsg: state.errMsg };
+        }
+        if (state.desc && !/^[.\-_\s]+$/.test(state.desc)) {
+            return { ok: true, desc: state.desc, errorMsg: '' };
+        }
+        return { ok: false, desc: '', errorMsg: `${descSel} vacío tras respuesta de ARBA.` };
+    }
+
+    /**
+     * Recupera una fila trabada en PrepareProducto.do: detecta dinámicamente si #<eliminarPrefix><idx> está visible,
+     * elimina la fila y la reabre con botonAgregar si quedó oculta, o limpia el código in-place si permanece visible.
+     */
+    async _recuperarFilaProducto(page, idx, { isCancelled = null, onLog = null } = {}) {
+        const eliminarSel = `#${this.selectors.itemEliminarPrefix}${idx}`;
+        const selCodigo = `[name="${this.selectors.itemCodigoUnicoPrefix}[${idx}]"]`;
+
+        const eliminarVisible = await page.evaluate((eSel) => {
+            const el = document.querySelector(eSel);
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
+        }, eliminarSel).catch(() => false);
+
+        if (eliminarVisible) {
+            this._emitLog(onLog, 'warn', `Eliminando fila [${idx}] trabada con ${eliminarSel}...`);
+            await this._raceAbort(page.locator(eliminarSel).first().click({ timeout: 5000 }).catch(() => { }));
+            await this._sleep(400, isCancelled);
+
+            const codigoVisibleTrasEliminar = await page.evaluate((cSel) => {
+                const el = document.querySelector(cSel);
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
+            }, selCodigo).catch(() => false);
+
+            if (!codigoVisibleTrasEliminar) {
+                this._emitLog(onLog, 'info', `Fila [${idx}] quedó oculta tras ${eliminarSel}; reabriendo con botonAgregar...`);
+                await this.humanMoveAndClick(page, this.selectors.botonAgregarItem, false);
+                await this._raceAbort(page.locator(selCodigo).first().waitFor({ state: 'visible', timeout: Math.min(10000, this.timeoutMs) }));
+                return;
+            }
+        } else {
+            this._emitLog(onLog, 'warn', `${eliminarSel} no visible en fila [${idx}]; limpiando campo de código para reintentar...`);
+        }
+
+        const codLoc = page.locator(selCodigo).first();
+        await this._raceAbort(codLoc.waitFor({ state: 'visible', timeout: Math.min(10000, this.timeoutMs) }));
+        await this._raceAbort(codLoc.fill(''));
+        await codLoc.evaluate((el) => {
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new Event('blur', { bubbles: true }));
+        }).catch(() => { });
+        await this._sleep(250, isCancelled);
+    }
+
+    /**
+     * Carga un ítem individual en PrepareProducto.do esperando confirmación de #<descPrefix><idx>,
+     * con verificación estricta de campos numéricos y recuperación automática ante micro-cortes de ARBA.
+     */
+    async _cargarItemProductoEnGrilla(activePage, { idx, item, useHumanSim, isCancelled = null, onLog = null }) {
+        const selCodigo = `[name="${this.selectors.itemCodigoUnicoPrefix}[${idx}]"]`;
+        const selUnidad = `select[name="${this.selectors.itemUnidadMedidaPrefix}[${idx}]"]`;
+        const selCantidad = `[name="${this.selectors.itemCantidadPrefix}[${idx}]"]`;
+        const selDetalle = `[name="${this.selectors.itemDetallePrefix}[${idx}]"]`;
+        const selUnidadPropia = `[name="${this.selectors.itemUnidadPropiaPrefix}[${idx}]"]`;
+        const selCantidadPropia = `[name="${this.selectors.itemCantidadPropiaPrefix}[${idx}]"]`;
+        const descSel = `#${this.selectors.itemDescProductoPrefix}${idx}`;
+
+        const codigoArba = String(item.codigoArba || '').trim();
+        const cantTexto = String(item.cantidadTexto || item.cantidad || '0').trim();
+        const detalleTexto = String(item.descripcion || '').trim();
+        const unidadPropiaTexto = this.itemUnidadMedidaPropiaDefault || String(item.unidadDescripcion || 'Unidades').trim();
+        const unidadArba = String(item.unidadMedida || this.itemUnidadMedidaDefault || '3').trim();
+
+        let lastReason = '';
+        for (let intento = 1; intento <= this.productoDescRetries; intento++) {
+            this._checkCancelled(isCancelled);
+
+            // 1. Ingresar código ARBA sin typos y verificando valor exacto + blur/change
+            await this.humanType(activePage, selCodigo, codigoArba, useHumanSim, {
+                allowTypos: false,
+                verify: true,
+                blurAfter: true
+            });
+
+            // 2. Esperar que el backend de ARBA resuelva y pinte #<descPrefix><idx>
+            const descRes = await this._esperarDescripcionProducto(activePage, idx, this.productoDescTimeoutMs);
+            if (!descRes.ok) {
+                lastReason = descRes.errorMsg || `No apareció ${descSel}.`;
+                if (intento < this.productoDescRetries) {
+                    this._emitLog(
+                        onLog,
+                        'warn',
+                        `Ítem [${idx}] (${codigoArba}) intento ${intento}/${this.productoDescRetries} sin descripción en ${descSel}: ${lastReason} Esperando ${this.productoRetryDelayMs}ms para reintentar...`
+                    );
+                    await this._sleep(this.productoRetryDelayMs, isCancelled);
+                    await this._recuperarFilaProducto(activePage, idx, { isCancelled, onLog });
+                    continue;
+                }
+                throw new Error(
+                    `ARBA no devolvió la descripción (${descSel}) para el ítem [${idx}] (${item.codigoPropio || codigoArba}) tras ${this.productoDescRetries} intentos: ${lastReason}`
+                );
+            }
+
+            // 3. Una vez validada la descripción, completar el resto de la fila con verificación estricta
+            await this._selectUnidadMedidaItem(activePage, idx, unidadArba, useHumanSim);
+            await this.humanType(activePage, selCantidad, cantTexto, useHumanSim, { allowTypos: false, verify: true });
+            await this.humanType(activePage, selDetalle, detalleTexto, useHumanSim, { verify: true });
+            await this.humanType(activePage, selUnidadPropia, unidadPropiaTexto, useHumanSim, { verify: true });
+            await this.humanType(activePage, selCantidadPropia, cantTexto, useHumanSim, { allowTypos: false, verify: true });
+
+            // 4. Verificación final de integridad antes de presionar Agregar/Confirmar
+            const snap = await activePage.evaluate(({ cSel, uSel, qSel, qpSel, dSel }) => ({
+                codigo: (document.querySelector(cSel)?.value || '').trim(),
+                unidad: (document.querySelector(uSel)?.value || '').trim(),
+                cant: (document.querySelector(qSel)?.value || '').trim(),
+                cantPropia: (document.querySelector(qpSel)?.value || '').trim(),
+                desc: (document.querySelector(dSel)?.textContent || '').trim()
+            }), { cSel: selCodigo, uSel: selUnidad, qSel: selCantidad, qpSel: selCantidadPropia, dSel: descSel }).catch(() => null);
+
+            if (snap) {
+                if (snap.unidad !== unidadArba) {
+                    await this._selectUnidadMedidaItem(activePage, idx, unidadArba, false);
+                }
+                if (snap.cant !== cantTexto) {
+                    await this._raceAbort(activePage.locator(selCantidad).first().fill(cantTexto));
+                }
+                if (snap.cantPropia !== cantTexto) {
+                    await this._raceAbort(activePage.locator(selCantidadPropia).first().fill(cantTexto));
+                }
+                if (snap.codigo !== codigoArba || !snap.desc) {
+                    lastReason = `Integridad perdida en fila [${idx}] (codigo="${snap.codigo}", desc="${snap.desc}").`;
+                    if (intento < this.productoDescRetries) {
+                        this._emitLog(onLog, 'warn', `${lastReason} Recuperando y reintentando (${intento}/${this.productoDescRetries})...`);
+                        await this._sleep(this.productoRetryDelayMs, isCancelled);
+                        await this._recuperarFilaProducto(activePage, idx, { isCancelled, onLog });
+                        continue;
+                    }
+                    throw new Error(lastReason);
+                }
+            }
+
+            if (intento > 1) {
+                this._emitLog(onLog, 'info', `Ítem [${idx}] (${codigoArba}) recuperado correctamente en intento ${intento}/${this.productoDescRetries} ("${descRes.desc.slice(0, 50)}").`);
+            }
+            return { desc: descRes.desc, intentos: intento };
+        }
+
+        throw new Error(`No se pudo cargar el ítem [${idx}] (${codigoArba}): ${lastReason}`);
     }
 
     /**
@@ -1651,23 +1873,13 @@ class ArbaPlaywrightService {
                     pct
                 );
 
-                const selCodigo = `[name="${this.selectors.itemCodigoUnicoPrefix}[${idx}]"]`;
-                const selCantidad = `[name="${this.selectors.itemCantidadPrefix}[${idx}]"]`;
-                const selDetalle = `[name="${this.selectors.itemDetallePrefix}[${idx}]"]`;
-                const selUnidadPropia = `[name="${this.selectors.itemUnidadPropiaPrefix}[${idx}]"]`;
-                const selCantidadPropia = `[name="${this.selectors.itemCantidadPropiaPrefix}[${idx}]"]`;
-
-                const cantTexto = String(item.cantidadTexto || item.cantidad || '0').trim();
-                const detalleTexto = String(item.descripcion || '').trim();
-                const unidadPropiaTexto = this.itemUnidadMedidaPropiaDefault || String(item.unidadDescripcion || 'Unidades').trim();
-                const unidadArba = String(item.unidadMedida || this.itemUnidadMedidaDefault || '3').trim();
-
-                await this.humanType(activePage, selCodigo, item.codigoArba || '', useHumanSim);
-                await this._selectUnidadMedidaItem(activePage, idx, unidadArba, useHumanSim);
-                await this.humanType(activePage, selCantidad, cantTexto, useHumanSim);
-                await this.humanType(activePage, selDetalle, detalleTexto, useHumanSim);
-                await this.humanType(activePage, selUnidadPropia, unidadPropiaTexto, useHumanSim);
-                await this.humanType(activePage, selCantidadPropia, cantTexto, useHumanSim);
+                await this._cargarItemProductoEnGrilla(activePage, {
+                    idx,
+                    item,
+                    useHumanSim,
+                    isCancelled,
+                    onLog
+                });
 
                 cargados++;
 

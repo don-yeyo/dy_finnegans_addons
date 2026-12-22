@@ -104,6 +104,7 @@ npm run install-all
 | `ARBA_SUPERVISOR_MAX_ITEMS` | Cantidad máxima de ítems de producto a cargar en Modo Supervisor (`0` = todos los ítems del remito) | `0` |
 | `ARBA_MAX_PRODUCTOS_TABLA` | Máximo de filas admitido por la grilla de productos de ARBA (`PrepareProducto.do`) | `30` |
 | `ARBA_PRODUCTO_AGREGAR_RETRIES` | Reintentos automáticos al presionar `botonAgregar` en `PrepareProducto.do` si la fila siguiente no se habilita de inmediato | `2` |
+| `ARBA_PRODUCTO_DESC_TIMEOUT_MS`, `ARBA_PRODUCTO_DESC_RETRIES`, `ARBA_PRODUCTO_RETRY_DELAY_MS` | Timeout (ms) esperando `#descProducto{idx}`, cantidad de reintentos y pausa (ms) antes de recuperar vía `#eliminar{idx}` | `10000`, `3`, `2000` |
 | `ARBA_AGRUPAR_PRODUCTOS_EXCEDENTE` | `true` activa el agrupamiento escalonado por familia de producto sí y solo sí el remito supera `ARBA_MAX_PRODUCTOS_TABLA` | `true` |
 | `ARBA_AGRUPAR_PRODUCTOS_SIEMPRE` | `true` agrupa **siempre** los ítems por rubro/familia (aun con <= 30 ítems) para acelerar la carga en ARBA | `false` |
 | `ARBA_AGRUPAMIENTO_FAMILIAS_JSON` | Array JSON ordenado con las reglas de agrupamiento escalonado (`familias`, `codigoArba`, `descripcion`) | `[{"familias":["PAS"],...}]` |
