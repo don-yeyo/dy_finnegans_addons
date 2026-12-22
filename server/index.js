@@ -186,7 +186,8 @@ if (require.main === module && process.env.NETLIFY !== 'true') {
         }
 
         const server = app.listen(PORT, () => {
-            console.log(`[Finnegans Addons] v1.1.0 - Server running on port ${PORT}`);
+            const { version: appVersion } = require('./package.json');
+            console.log(`[Finnegans Addons] v${appVersion} - Server running on port ${PORT}`);
         });
 
         let shuttingDown = false;
