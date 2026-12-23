@@ -90,7 +90,7 @@ describe('ArbaPlaywrightService - integridad humanType y recuperación #descProd
         };
 
         svc.humanType = async (_page, sel, value, _enabled, options = {}) => {
-            callOrder.push(`type:${sel}:${value}:${options.allowTypos === false ? 'noTypo' : 'auto'}`);
+            callOrder.push(`type:${sel}:${value}:${options.allowTypos === false ? 'noTypo' : 'auto'}:${options.forceKeyboard ? 'kbd' : 'fill'}:${options.pressTabAfter ? 'tab' : 'noTab'}`);
             if (sel.includes('CodigoUnico')) {
                 domState.codigo = String(value);
                 domState.desc = 'PASTAS FRESCAS';
@@ -144,9 +144,43 @@ describe('ArbaPlaywrightService - integridad humanType y recuperación #descProd
         });
 
         assert.equal(res.intentos, 1);
-        assert.equal(callOrder[0], 'type:[name="operacionProductoTablaCodigoUnico[0]"]:190220:noTypo');
+        assert.equal(callOrder[0], 'type:[name="operacionProductoTablaCodigoUnico[0]"]:190220:noTypo:kbd:tab');
         assert.equal(callOrder[1], 'waitDesc');
         assert.equal(callOrder[2], 'select:3');
+    });
+
+    it('humanType con enabled=false y forceKeyboard=true+pressTabAfter usa teclado real y Tab', async () => {
+        const svc = new ArbaPlaywrightService();
+        let val = '';
+        let clicked = false;
+        const events = [];
+
+        const mockPage = {
+            locator: () => makeLocatorMock({
+                getVal: () => val,
+                setVal: (v) => { val = v; events.push(`fill:${v}`); },
+                onClick: () => { clicked = true; events.push('click'); }
+            }),
+            mouse: { move: async () => { }, click: async () => { } },
+            keyboard: {
+                press: async (k) => { events.push(`press:${k}`); },
+                type: async (txt) => { val = txt; events.push(`type:${txt}`); }
+            }
+        };
+
+        await svc.humanType(mockPage, '[name="operacionProductoTablaCodigoUnico[0]"]', '210690', false, {
+            allowTypos: false,
+            forceKeyboard: true,
+            verify: true,
+            pressTabAfter: true,
+            blurAfter: true
+        });
+
+        assert.equal(clicked, true);
+        assert.equal(val, '210690');
+        assert.ok(events.includes('type:210690'));
+        assert.ok(events.includes('press:Tab'));
+        assert.equal(events.includes('fill:210690'), false);
     });
 
     it('_cargarItemProductoEnGrilla recupera fila [1] con #eliminar1 visible que oculta fila -> botonAgregar', async () => {

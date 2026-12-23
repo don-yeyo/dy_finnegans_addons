@@ -1,6 +1,6 @@
 {
   "name": "dy-finnegans-addons",
-  "version": "2.1.0",
+  "version": "2.3.0",
   "description": "Finnegans Addons - Herramientas auxiliares para Don Yeyo S.A.",
   "main": "server/index.js",
   "scripts": {

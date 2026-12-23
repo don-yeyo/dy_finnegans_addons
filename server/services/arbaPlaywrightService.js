@@ -744,6 +744,8 @@ class ArbaPlaywrightService {
     /**
      * Escribe texto en un campo simulando cadencia humana, errores ocasionales y corrección con Backspace.
      * En campos numéricos/códigos desactiva typos por defecto y siempre verifica el valor final del input.
+     * Con `forceKeyboard: true` usa eventos reales de teclado incluso cuando `enabled` es `false`
+     * (necesario en campos de ARBA cuyos handlers escuchan keydown/keypress/keyup y Tab).
      */
     async humanType(page, selector, value, enabled = this.humanSimulation, options = {}) {
         this._checkCancelled();
@@ -752,13 +754,20 @@ class ArbaPlaywrightService {
         const allowTypos = typeof options.allowTypos === 'boolean' ? options.allowTypos : !isNumericText;
         const verify = options.verify !== false;
         const blurAfter = Boolean(options.blurAfter);
+        const forceKeyboard = Boolean(options.forceKeyboard);
+        const pressTabAfter = Boolean(options.pressTabAfter);
 
         const locator = page.locator(selector).first();
         await this._raceAbort(locator.waitFor({ state: 'visible', timeout: this.timeoutMs }));
         await locator.scrollIntoViewIfNeeded().catch(() => { });
 
-        if (!enabled) {
+        if (!enabled && !forceKeyboard) {
             await this._raceAbort(locator.fill(text));
+        } else if (!enabled && forceKeyboard) {
+            await this._raceAbort(locator.fill(''));
+            await this._raceAbort(locator.click());
+            await locator.focus().catch(() => { });
+            await this._raceAbort(page.keyboard.type(text, { delay: 15 }));
         } else {
             await this.humanMoveAndClick(page, selector, true);
             await locator.focus().catch(() => { });
@@ -787,12 +796,23 @@ class ArbaPlaywrightService {
         if (verify) {
             const actualVal = await locator.inputValue().catch(() => null);
             if (actualVal !== null && actualVal.trim() !== text.trim()) {
-                await this._raceAbort(locator.fill(text));
-                await locator.evaluate((el) => {
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                }).catch(() => { });
+                if (forceKeyboard) {
+                    await this._raceAbort(locator.fill(''));
+                    await this._raceAbort(locator.click());
+                    await locator.focus().catch(() => { });
+                    await this._raceAbort(page.keyboard.type(text, { delay: 15 }));
+                } else {
+                    await this._raceAbort(locator.fill(text));
+                    await locator.evaluate((el) => {
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }).catch(() => { });
+                }
             }
+        }
+
+        if (pressTabAfter) {
+            await this._raceAbort(page.keyboard.press('Tab').catch(() => { }));
         }
 
         if (blurAfter) {
@@ -1626,10 +1646,12 @@ class ArbaPlaywrightService {
         for (let intento = 1; intento <= this.productoDescRetries; intento++) {
             this._checkCancelled(isCancelled);
 
-            // 1. Ingresar código ARBA sin typos y verificando valor exacto + blur/change
+            // 1. Ingresar código ARBA con eventos reales de teclado + Tab para disparar búsqueda de #descProducto
             await this.humanType(activePage, selCodigo, codigoArba, useHumanSim, {
                 allowTypos: false,
+                forceKeyboard: true,
                 verify: true,
+                pressTabAfter: true,
                 blurAfter: true
             });
 
